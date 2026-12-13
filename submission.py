@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Callable, Literal, Protocol, TypedDict
 
+from src.engine import PrefillDecodeEngine
+
 if TYPE_CHECKING:
     from transformers import Qwen2ForCausalLM
 
@@ -26,4 +28,8 @@ class Context(Protocol):
 
 def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> Engine:
     """Use context.target, context.device, context.eos_id and context.max_active."""
+    if variant=="optimized":
+        return PrefillDecodeEngine(context, idle_chunk_size=256, busy_chunck_size=64)
+    if variant=="ablation":
+        return PrefillDecodeEngine(context, idle_chunk_size=128, busy_chunck_size=128)
     raise NotImplementedError("Implement the optimized and ablation variants.")
