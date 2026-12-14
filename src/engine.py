@@ -30,6 +30,10 @@ class PrefillDecodeEngine:
 
         self.waiting=deque()
         self.active=[]
+        self.decode_forwards=0
+        self.prefill_forwards=0
+        self.idle_chunk_uses=0
+        self.busy_chunk_uses=0
 
     def admit_requests(self, arrivals):
         for req in arrivals:
@@ -61,6 +65,7 @@ class PrefillDecodeEngine:
     def decode(self, state, emit):
         """S3 Decode: feed 1 token, reuse KV cache, emit 1 token."""
         next_token=self.run_model(state, [state.last_token_id])
+        self.decode_forwards+=1
         state.last_token_id=next_token#Updates last_token_id so the next decode step feeds in this new token.
         state.emitted+=1
         emit(state.request_id, next_token)#Sends the token to the driver immediately so it records the timestamp.
@@ -68,10 +73,11 @@ class PrefillDecodeEngine:
     def prefill(self, state, chunk_size, emit):
         """S3 Prefill: feed a chunk of prompt to fill KV cache."""
         start=state.prefill_pos
-        end=start.prefill_pos+chunk_size
+        end=start+chunk_size
         chunk=state.prompt_ids[start:end]
 
         next_token=self.run_model(state, chunk)
+        self.prefill_forwards+=1
         state.prefill_pos+=len(chunk)
 
         if state.is_decoding():#emit the first output token only if entire prompt is finished
@@ -91,9 +97,14 @@ class PrefillDecodeEngine:
                 decoding_count+=1
 
         #prefill phase
+        busy=decoding_count>0
         chunk_size=self.busy_chunk_size if decoding_count>0 else self.idle_chunk_size
         for state in self.active:
             if not state.is_decoding():
+                if busy:
+                    self.busy_chunk_uses+=1
+                else:
+                    self.idle_chunk_uses+=1
                 self.prefill(state, chunk_size, emit)
                 break
 
