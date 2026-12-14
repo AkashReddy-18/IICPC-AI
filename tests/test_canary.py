@@ -28,7 +28,7 @@ class FakeTargetModel:#checks weather it produces according to ouptu rules or no
 
 class DeterministicToyModel:#checks wether input is being proccessed correctly or not
     """Deterministic CPU model to verify multi-request exact greedy parity against BaselineEngine."""
-    def __int__(self, vocab_size=32, eos_id=0):
+    def __init__(self, vocab_size=32, eos_id=0):
         self.vocab_size=vocab_size
         self.eos_id=eos_id
 
@@ -46,7 +46,7 @@ class DeterministicToyModel:#checks wether input is being proccessed correctly o
         for pos in range(seq_len):
             abs_pos=past_len+pos#Finds the token's true position in the whole sequence
             tok=int(input_ids[0, pos].item())
-            winner=self.eos_id if (abs_pos%3==1) else ((tok*7+abs_pos+3))
+            winner=self.eos_id if (abs_pos%3==1) else (((tok*7+abs_pos+3)%self.vocab_size))
             logits[0, pos, winner]=10.0
 
         return SimpleNamespace(logits=logits, past_key_values=past_key_values)
@@ -85,9 +85,9 @@ def edge_case_vs_baseline():#confirm that your chunking, positions, caches and q
     ]
 
     def run_all(variant):#random input for stress testing the logic
-        ctx=SimpleNamespace(target=DeterministicToyModel(), device="cpu", eod_id=0, max_active=8)
+        ctx=SimpleNamespace(target=DeterministicToyModel(), device="cpu", eos_id=0, max_active=8)
         eng=BaselineEngine(ctx) if variant=="baseline" else make_engine(ctx, variant)
-        outputs={r["request_ids"]:[] for r in requests}
+        outputs={r["request_id"]:[] for r in requests}
         total_needed=sum(r["output_tokens"] for r in requests)
 
         def emit(rid, tok):
