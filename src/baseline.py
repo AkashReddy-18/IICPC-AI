@@ -38,6 +38,8 @@ class BaselineEngine:
         self.waiting: deque[RequestState] = deque()#creates an empty waiting line for requests 
         #that arrive when all 8 active slots are full.
         self.active: list[RequestState] = []#empty list that can hold up to 8 requests
+        self.decode_forwards=0
+        self.prefill_forwards=0
 
     def _admit(self, arrivals: list[dict]) -> None:#starting with _ mean it is a internal helper
         for req in arrivals:#packing every request in the waiting list
@@ -82,13 +84,17 @@ class BaselineEngine:
     def step(self, arrivals: list[dict], emit: callable[[str, int], None])->None:#emit is a callback function passed in by the driver
         self._admit(arrivals)#First, admit any newly arrived requests into waiting and move them into active if slots are free.
 
+        #decode phase
         for state in self.active:
             if not state.is_decoding or state.is_done:#if a request hasn't finished prefill yet or is already finished, we skip it during the decode phase.
                 continue
             next_tok=self._forward_one(state, [state.last_token_id])#Wraps state.last_token_id in a 1-item list [...] and runs one decode forward pass
+            self.decode_forwards+=1
             state.last_token_id=next_tok#saves this new token as the input for the next decode step.
             state.emitted+=1
             emit(state.request_id, next_tok)
+
+        #prefill phase
         for state in self.active:
             if not state.is_decoding:
                 chunk=state.prompt_ids[
@@ -96,6 +102,7 @@ class BaselineEngine:
                 ]
                 next_tok=self._forward_one(state, chunk)
                 state.prefill_pos+=len(chunk)
+                self.prefill_forwards+=1
                 if state.is_decoding:
                     state.last_token_id=next_tok
                     state.emitted+=1
