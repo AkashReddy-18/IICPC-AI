@@ -24,7 +24,7 @@ REVISION="8faed761d45a263340a0528343f099c05c9a4323"
 
 def p95nearest(values: list[float])->float:
     ordered=sorted(values)
-    idx=math.ceil(0.95*len[ordered])-1
+    idx=math.ceil(0.95*len(ordered))-1
     return ordered[max(0, idx)]
 
 def build_engine(ctx, variant:str):
@@ -95,10 +95,10 @@ def run_trial(ctx, variant: str, workload_name: str, raw_requests: list[dict])->
         nonlocal finished_count, triggered
         now_ms=time.perf_counter()*1000.0-start_ms
         rec=records[rid]
-        rec["tocken_ids"].append(int(tok))
+        rec["token_ids"].append(int(tok))
         rec["commit_ms"].append(now_ms)
 
-        if len(rec["tocken_ids"])==target_counts[rid]:#If this was the request's last token, count it as finished.
+        if len(rec["token_ids"])==target_counts[rid]:#If this was the request's last token, count it as finished.
             finished_count+=1
 
         if workload_name=="pressure" and not triggered and rid in steady_ids and len(rec["commit_ms"])==4:
@@ -106,7 +106,7 @@ def run_trial(ctx, variant: str, workload_name: str, raw_requests: list[dict])->
             for org_idx, hreq in held_back:
                 abs_arrival=now_ms+hreq["arrival_ms"]
                 hreq["arrival_ms"]=abs_arrival
-                records[hreq["request_id"]]["sched_arrival_ms"]=abs_arrival
+                records[hreq["request_id"]]["scheduled_arrival_ms"]=abs_arrival
                 pending.append((abs_arrival, org_idx, hreq))
             pending.sort(key=lambda item: (item[0], item[1]))
 
@@ -180,7 +180,7 @@ def main()->None:
 
     tokenizer=AutoTokenizer.from_pretrained(MODEL_ID, revision=REVISION)#load tokenizer
     model=AutoModelForCausalLM.from_pretrained(
-        MODEL_ID, revision=REVISION, torch_dtype=dtype
+        MODEL_ID, revision=REVISION, dtype=dtype
     ).to(device)
     model.eval()#load model
     ctx=SimpleNamespace(
@@ -203,21 +203,21 @@ def main()->None:
     for wname in ["burst", "pressure"]:
         print(f"\n=== Workload: {wname} ===")
         for variant in ["baseline", "optimized", "ablation"]:
-            trails=[]
+            trials=[]
             summaries=[]
             last_counters=[]
 
             for _ in range(3):
                 trail_data, counters=run_trial(ctx, variant, wname, data[wname])
-                trails.append(trail_data)
+                trials.append(trail_data)
                 summaries.append(summarize_trial(trail_data, data[wname], wname))
                 last_counters=counters
 
-            output["workloads"][wname][variant]={"trails": trails}
+            output["workloads"][wname][variant]={"trials": trials}
 
             ref=output["workloads"][wname]["baseline"]["trials"][0]
             exact_trials=[]
-            for t in trails:
+            for t in trials:
                 exact=sum(
                     1
                     for r in data[wname]
@@ -241,11 +241,11 @@ def main()->None:
                 line+=f" | counters={last_counters}"
             print(line)
 
-        result_dir=REPO_ROOT/"results"
-        result_dir.mkdir(exist_ok=True)
-        out_file=result_dir/"practice.json"
-        out_file.write_text(json.dumps(output, indent=2))
-        print(f"\nsaved {out_file}")
+    result_dir=REPO_ROOT/"results"
+    result_dir.mkdir(exist_ok=True)
+    out_file=result_dir/"practice.json"
+    out_file.write_text(json.dumps(output, indent=2))
+    print(f"\nsaved {out_file}")
 
 if __name__=="__main__":
     main()
