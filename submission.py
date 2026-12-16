@@ -28,8 +28,17 @@ class Context(Protocol):
 
 def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> Engine:
     """Use context.target, context.device, context.eos_id and context.max_active."""
-    if variant=="optimized":
-        return PrefillDecodeEngine(context, idle_chunk_size=256, busy_chunck_size=64)
     if variant=="ablation":
-        return PrefillDecodeEngine(context, idle_chunk_size=128, busy_chunck_size=128)
+        return PrefillDecodeEngine(
+            context,
+            idle_chunk_size=512,
+            busy_chunck_size=128,
+            use_batch_decode=False,
+        )
+    return PrefillDecodeEngine(
+        context,
+        idle_chunk_size=512,
+        busy_chunck_size=128,
+        use_batch_decode=True,
+    )
     raise NotImplementedError("Implement the optimized and ablation variants.")
