@@ -27,6 +27,7 @@ class PrefillDecodeEngine:
 
         self.idle_chunk_size=idle_chunk_size
         self.busy_chunk_size=busy_chunck_size
+        self.use_batch_decode=use_batch_decode
 
         self.waiting=deque()
         self.active=[]
