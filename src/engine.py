@@ -24,27 +24,27 @@ class SlotKVLayer(DynamicLayer):
         self.keys = self.k_layer[:, :, :0, :]
         self.values = self.v_layer[:, :, :0, :]
 
-    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
-        cur=self.layer_lens[layer_idx]
+    def update(self, key_states, value_states, cache_kwargs=None):
+        cur=self.cur_len
         seq_len=key_states.shape[2]#how many new tokens are arriving right now
         new_len=cur+seq_len
-        if new_len>self.pool.max_seq_len:#safet guardrail
+        if new_len>self.max_seq_len:#safet guardrail
             raise RuntimeError(
-                f"KV slot overflow: {new_len} > max_seq_len={self.pool.max_seq_len}"
+                f"KV slot overflow: {new_len} > max_seq_len={self.max_seq_len}"
             )
-        self.k_layer[layer_idx, :, :, cur:new_len, :].copy_(key_states)#copying the contents in respective sector
-        self.v_layer[layer_idx, :, :, cur:new_len, :].copy_(value_states)
+        self.k_layer[:, :, cur:new_len, :].copy_(key_states)#copying the contents in respective sector
+        self.v_layer[:, :, cur:new_len, :].copy_(value_states)
         self.cur_len=new_len
         self.keys=self.k_layer[:, :, :new_len, :]#updating keys 
         self.values=self.v_layer[:, :, :new_len, :]
         return self.keys, self.values
     
-    def get_seq_length(self, layer_idx = 0)-> int:#tells how many past tokens are already cached so 
+    def get_seq_length(self)-> int:#tells how many past tokens are already cached so 
         #it computes right RoPE positions
-        return self.layer_lens[layer_idx]
+        return self.cur_len
     
     def get_max_cache_shape(self):
-        return self.pool.max_seq_len
+        return self.max_seq_len
 
     def crop(self, max_length:int):#Instant O(1) rollback for speculative decoding later
         if self.cur_len > max_length:
@@ -60,7 +60,6 @@ class SlotKVLayer(DynamicLayer):
 class SlotKVCache(Cache):
     """A single pre-allocated KV chunk (slot) carved from KVMemoryPool."""
     def __init__(self, pool, slot_idx: int):
-        super().__init__()
         self.pool=pool
         self.slot_idx=slot_idx
         layers=[
