@@ -248,9 +248,10 @@ def main()->None:
                 med_gap=statistics.median(s["p95_worst_gap_ms"] for s in summaries)
                 line+=f" | p95_worst_gap_ms={med_gap:.1f}ms"
                 variant_summary["p95_worst_gap_ms"]=round(med_gap, 1)
-            summary[wname][variant]=variant_summary
             if last_counters["prefill_forwards"] is not None:
                 line+=f" | counters={last_counters}"
+                variant_summary["counters"]=last_counters
+            summary[wname][variant]=variant_summary
             print(line)
 
     result_dir=REPO_ROOT/"results"
