@@ -13,6 +13,7 @@ class RequestState:
         self.prefill_pos=0
         self.emitted=0
         self.last_token_id=None
+        self.history=list(prompt_ids)#stores every token seen by the request so far
     def is_decoding(self):
         return self.prefill_pos>=len(self.prompt_ids)
 
@@ -20,7 +21,16 @@ class RequestState:
         return self.emitted>=self.output_tokens
 
 class PrefillDecodeEngine:
-    def __init__(self, context, idle_chunk_size=512, busy_chunck_size=128, use_batch_decode=True):
+    def __init__(
+            self,
+            context, 
+            idle_chunk_size=512, 
+            busy_chunck_size=128, 
+            use_batch_decode=True,
+            use_speculative=True,
+            spec_k=4,
+            ngram_size=3
+    ):
         self.target=context.target
         self.device=context.device
         self.max_active=context.max_active
@@ -28,6 +38,9 @@ class PrefillDecodeEngine:
         self.idle_chunk_size=idle_chunk_size
         self.busy_chunk_size=busy_chunck_size
         self.use_batch_decode=use_batch_decode
+        self.use_speculative=use_speculative
+        self.spec_k=spec_k
+        self.ngram_size=ngram_size
 
         self.waiting=deque()
         self.active=[]
@@ -35,6 +48,8 @@ class PrefillDecodeEngine:
         self.prefill_forwards=0
         self.idle_chunk_uses=0
         self.busy_chunk_uses=0
+        self.spec_drafted=0
+        self.spec_accepted=0
 
     @staticmethod
     def _get_layer_kv(cache, layer_idx:int):
@@ -43,6 +58,16 @@ class PrefillDecodeEngine:
             return layer.keys, layer.values
         return cache.key_cache[layer_idx], cache.value_cache[layer_idx]
     
+    @staticmethod
+    def _ngram_draft(history: list[int], max_draft: int, ngram_size: int)->list[int]:
+        if max_draft<=0 or len(history)<ngram_size+1:
+            return []
+        needle=history[-ngram_size:]
+        limit=len(history)-ngram_size
+        for i in range(limit-1, -1, -1):#scanning backwards to prefer freshest context match
+            if history[i:i+ngram_size]==needle:
+                return history[i+ngram_size:i+ngram_size+max_draft]#ngram - search engine, max_draft - the output we predict after the ngram is satisfied
+        return []
 
     def admit_requests(self, arrivals):
         for req in arrivals:
@@ -77,22 +102,14 @@ class PrefillDecodeEngine:
         next_token=self.run_model(state, [state.last_token_id])
         self.decode_forwards+=1
         state.last_token_id=next_token#Updates last_token_id so the next decode step feeds in this new token.
+        state.history.append(next_token)
         state.emitted+=1
         emit(state.request_id, next_token)#Sends the token to the driver immediately so it records the timestamp.
 
-    @torch.inference_mode()
-    def decode_batch(self, states, emit):
-        if not self.use_batch_decode or len(states)==1 or not hasattr(self.target, "config"):
-            for state in states:
-                self.decode(state, emit)
-            return
-        B=len(states)#NO. of decoding requests
+    def _build_batch_cache(self, states, lengths, max_len):#padding everything to max length
         num_layers=self.target.config.num_hidden_layers
-        lengths=[s.cache.get_seq_length() for s in states]#how many past tokens each request has in its KV cache
-        max_len=max(lengths)
-
         batch_cache=DynamicCache()
-        for layer_idx in range(num_layers):#padding shortest caches to match with longest cache
+        for layer_idx in range(num_layers):
             k_list, v_list=[], []
             for s, length in zip(states, lengths):
                 k, v=self._get_layer_kv(s.cache, layer_idx)
@@ -104,7 +121,20 @@ class PrefillDecodeEngine:
                     v=torch.cat([zeros, v], dim=2)
                 k_list.append(k)
                 v_list.append(v)
-            batch_cache.update(torch.cat(k_list, dim=0), torch.cat(v_list, dim=0), layer_idx)#stacking all B requests along batch dimension
+            batch_cache.update(torch.cat(k_list, dim=0), torch.cat(v_list, dim=0), layer_idx)
+        return batch_cache
+
+    @torch.inference_mode()
+    def decode_batch(self, states, emit):
+        if not self.use_batch_decode or len(states)==1 or not hasattr(self.target, "config"):
+            for state in states:
+                self.decode(state, emit)
+            return
+        B=len(states)#NO. of decoding requests
+        num_layers=self.target.config.num_hidden_layers
+        lengths=[s.cache.get_seq_length() for s in states]#how many past tokens each request has in its KV cache
+        max_len=max(lengths)
+        batch_cache=self._build_batch_cache(states, lengths, max_len)
 
         input_ids=torch.tensor(
             [[s.last_token_id] for s in states], dtype=torch.long, device=self.device
@@ -137,8 +167,92 @@ class PrefillDecodeEngine:
         next_tokens=torch.argmax(out.logits[:, -1, :], dim=-1).tolist()#picks the greedy next token for all B integers
         for state, next_token in zip(states, next_tokens):
             state.last_token_id=int(next_token)
+            state.history.append(int(next_token))
             state.emitted+=1
             emit(state.request_id, int(next_token))
+
+    @torch.inference_mode()
+    def decode_speculative(self, states, emit):
+        if not hasattr(self.target, "config"):
+            self.decode_batch(states, emit)
+            return
+
+        drafts_per_req=[]
+        for s in states:
+            remaining=s.output_tokens-s.emitted
+            max_d=min(self.spec_k, remaining-1)
+            drafts_per_req.append(self._ngram_draft(s.history, max_d, self.ngram_size))
+
+        K=max((len(d) for d in drafts_per_req), default=0)#longest draft in the batch
+        if K==0:
+            self.decode_batch(states, emit)
+            return
+
+        B=len(states)
+        num_layers=self.target.config.num_hidden_layers
+        lengths=[s.cache.get_seq_length() for s in states]
+        max_len=max(lengths)
+        batch_cache=self._build_batch_cache(states, lengths, max_len)
+
+        rows=[]
+        for s, d in zip(states, drafts_per_req):
+            pad_d=[s.last_token_id]*(K-len(d))
+            rows.append([s.last_token_id]+d+pad_d)
+
+        input_ids=torch.tensor(rows, dtype=torch.long, device=self.device)
+        attention_mask=torch.zeros((B, max_len+K+1), dtype=torch.long, device=self.device)#masks leftout padding
+
+        for b, length in enumerate(lengths):
+            attention_mask[b, max_len-length:]=1
+        position_ids=torch.tensor(
+            [[length+i for i in range(K+1)] for length in lengths],
+            dtype=torch.long,
+            device=self.device,
+        )#to find correct positions for RoPE
+
+        out=self.target(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=batch_cache,
+            use_cache=True,
+        )
+        self.decode_forwards+=1
+
+        preds=torch.argmax(out.logits, dim=-1).tolist()#pred_row[j] is the target model's greedy prediction for the token after position j  
+        accepted_counts=[]
+        for state, d, pred_row in zip(states, drafts_per_req, preds):
+            self.spec_drafted+=len(d)
+            accepted=0
+            for j in range(len(d)):
+                if int(pred_row[j])==d[j]:
+                    accepted+=1
+                else:#on the first mismatch it stops
+                    break
+            self.spec_accepted+=accepted#accepted- total matches
+            accepted_counts.append(accepted)
+
+            new_tokens=d[:accepted]+[int(pred_row[accepted])]#Next to all accepted tokens 
+            remaining=state.output_tokens-state.emitted
+            new_tokens=new_tokens[:remaining]#remaining > len(new_tokens) doesnt effect any thing
+
+            for tok in new_tokens:
+                state.history.append(tok)
+                state.emitted+=1
+                emit(state.request_id, tok)
+            state.last_token_id=new_tokens[-1]
+
+        for layer_idx in range(num_layers):
+            k_batched, v_batched=self._get_layer_kv(out.past_key_values, layer_idx)
+            start=k_batched.shape[2]-(K+1)#Points to the first of the K + 1 newly computed KV entries.
+            for b, (state, accepted) in enumerate(zip(states, accepted_counts)):
+                if not state.is_done():
+                    keep=accepted+1
+                    state.cache.update(
+                        k_batched[b:b+1, :, start:start+keep, :].contiguous(),
+                        v_batched[b:b+1, :, start:start+keep, :].contiguous(),
+                        layer_idx
+                    )
 
     def prefill(self, state, chunk_size, emit):
         """S3 Prefill: feed a chunk of prompt to fill KV cache."""
@@ -152,6 +266,7 @@ class PrefillDecodeEngine:
 
         if state.is_decoding():#emit the first output token only if entire prompt is finished
             state.last_token_id=next_token
+            state.history.append(next_token)
             state.emitted+=1
             emit(state.request_id, next_token)
 
@@ -165,7 +280,10 @@ class PrefillDecodeEngine:
         ]
         decoding_count=len(decoding_states)
         if decoding_count>0:
-            self.decode_batch(decoding_states, emit)#gathering all active requests and sending them
+            if self.use_speculative and self.use_batch_decode:
+                self.decode_speculative(decoding_states, emit)
+            else:
+                self.decode_batch(decoding_states, emit)
 
         #prefill phase
         busy=decoding_count>0
