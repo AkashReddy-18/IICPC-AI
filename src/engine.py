@@ -11,7 +11,7 @@ except ImportError:
 class SlotKVLayer(DynamicLayer):
     """One transformer layer inside a pre-allocated KV slot."""
 
-    def __int__(self, k_layer:torch.Tensor, v_layer:torch.Tensor, max_seq_len: int):
+    def __init__(self, k_layer:torch.Tensor, v_layer:torch.Tensor, max_seq_len: int):
         if DynamicLayer is not object:
             super().__init__()
         self.k_layer = k_layer  # shape: (1, kv_heads, max_seq_len, head_dim)
