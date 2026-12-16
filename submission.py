@@ -42,7 +42,7 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
         busy_chunck_size=192,
         use_batch_decode=True,
         use_speculative=True,
-        spec_k=4,
+        spec_k=10,
         ngram_size=3,
     )
     raise NotImplementedError("Implement the optimized and ablation variants.")
