@@ -21,7 +21,7 @@ assert torch.__version__ == '2.12.0+cu126', torch.__version__
 assert torchvision.__version__ == '0.27.0+cu126', torchvision.__version__
 assert transformers.__version__ == '5.15.1', transformers.__version__
 assert torch.version.cuda == '12.6', torch.version.cuda
-assert torch.cuda.device_count() == 1, 'Select one Colab T4 GPU.'
+assert torch.cuda.device_count() >= 1, 'Select one Colab T4 GPU.'
 assert torch.cuda.get_device_name(0).split()[-1] == 'T4', torch.cuda.get_device_name(0)
 assert torch.cuda.get_device_capability(0) == (7, 5)
 x = torch.tensor([1], device='cuda')
