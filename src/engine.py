@@ -1,6 +1,80 @@
 from collections import deque
 import torch
 from transformers import DynamicCache
+from transformers.cache_utils import Cache
+
+class SlotKVCache(Cache):
+    """A single pre-allocated KV chunk (slot) carved from KVMemoryPool."""
+    def __init__(self, pool, slot_idx: int):
+        super().__init__()
+        self.pool=pool
+        self.slot_idx=slot_idx
+        self.k_slot=pool.k_pool[slot_idx]
+        self.v_slot=pool.v_pool[slot_idx]
+        self.layer_lens=[0]*pool.num_layers#tracks howmany tokens written into this chunk
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        cur=self.layer_lens[layer_idx]
+        seq_len=key_states.shape[2]#how many new tokens are arriving right now
+        new_len=cur+seq_len
+        if new_len>self.pool.max_seq_len:#safet guardrail
+            raise RuntimeError(
+                f"KV slot overflow: {new_len} > max_seq_len={self.pool.max_seq_len}"
+            )
+        self.k_slot[layer_idx, :, :, cur:new_len, :].copy_(key_states)
+        self.v_slot[layer_idx, :, :, cur:new_len, :].copy_(value_states)
+        self.layer_lens[layer_idx]=new_len
+        return (
+            self.k_slot[layer_idx, :, :, :new_len, :],
+            self.v_slot[layer_idx, :, :, :new_len, :],
+        )
+
+    def get_seq_length(self, layer_idx = 0)-> int:#tells how many past tokens are already cached so 
+        #it computes right RoPE positions
+        return self.layer_lens[layer_idx]
+    
+    def get_max_cache_shape(self):
+        return self.pool.max_seq_len
+
+    def crop(self, max_length:int):#Instant O(1) rollback for speculative decoding later
+        for i in range(len(self.layer_lens)):
+            if self.layer_lens[i]>max_length:
+                self.layer_lens[i]=max_length
+
+    def reset(self):
+        for i in range(len(self.layer_lens)):
+            self.layer_lens[i]=0
+
+class KVMemoryPool:
+    """Pre-allocates one dedicated KV-cache GPU block and divides it into `num_slots` chunks."""
+
+    def __init__(self, target, device, num_slots:int, max_seq_len:int=2048):
+        self.enabled=hasattr(target, "config")#check wether target is real hugging face model
+        if not self.enabled:
+            return
+
+        cfg=target.config
+        self.num_layers=cfg.num_hidden_layers
+        self.num_kv_heads=cfg.num_key_value_heads
+        self.head_dim=getattr(cfg, "head_dim", cfg.hidden_size//cfg.num_attention_heads)
+        self.max_seq_len=max_seq_len#max token (prompt + generated output)
+
+        dtype=next(target.parameters()).dtype
+        shape=(num_slots, self.num_layers, 1, self.num_kv_heads, max_seq_len, self.head_dim)
+        self.k_pool=torch.empty(shape, dtype=dtype, device=device)
+        self.v_pool=torch.empty(shape, dtype=dtype, device=device)
+        self.free_slots=list(range(num_slots))
+
+    def acquire(self):#called when a request moved from waiting to active
+        if not self.enabled:#for CPU tests
+            return DynamicCache()
+        slot_idx=self.free_slots.pop()
+        return SlotKVCache(self, slot_idx)
+
+    def release(self, cache):#called when request finished the output tokens
+        if self.enabled and isinstance(cache, SlotKVCache):
+            cache.reset()
+            self.free_slots.append(cache.slot_idx)
 
 class RequestState:
     """stores the KV cache and progress for one request."""
@@ -9,7 +83,7 @@ class RequestState:
         self.prompt_ids=prompt_ids
         self.output_tokens=output_tokens
 
-        self.cache=DynamicCache()#each request has its own KV cache
+        self.cache=None#a request in waiting queue dont need memory yet.
         self.prefill_pos=0
         self.emitted=0
         self.last_token_id=None
@@ -24,6 +98,13 @@ class PrefillDecodeEngine:
         self.target=context.target
         self.device=context.device
         self.max_active=context.max_active
+
+        self.kv_pool=KVMemoryPool(
+            target=self.target,
+            device=self.device,
+            num_slots=self.max_active,
+            max_seq_len=2048,
+        )
 
         self.idle_chunk_size=idle_chunk_size
         self.busy_chunk_size=busy_chunck_size
@@ -45,7 +126,9 @@ class PrefillDecodeEngine:
             self.waiting.append(state)
 
         while len(self.waiting)>0 and len(self.active)<self.max_active:
-            self.active.append(self.waiting.popleft())
+            state=self.waiting.popleft()
+            state.cache=self.kv_pool.acquire()#giving slot for an active request
+            self.active.append(state)
 
     @torch.inference_mode()
     def run_model(self, state, token_ids):
@@ -112,4 +195,7 @@ class PrefillDecodeEngine:
         for state in self.active:
             if not state.is_done():
                 running.append(state)
+            else:
+                self.kv_pool.release(state.cache)#removing slot for finished request
+                state.cache=None
         self.active=running
