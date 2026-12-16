@@ -7,8 +7,8 @@ import torch
 import submission
 import src.driver as driver
 
-SPEC_K_VALUES = [4, 6, 8]
-NGRAM_SIZES = [3, 4, 5]
+SPEC_K_VALUES = [10, 12]
+NGRAM_SIZES = [3, 4]
 
 SUMMARY_IN = os.path.join("results", "summary.json")
 SWEEP_OUT = os.path.join("results", "spec_sweep_summary.json")
