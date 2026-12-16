@@ -25,7 +25,7 @@ class PrefillDecodeEngine:
             self,
             context, 
             idle_chunk_size=512, 
-            busy_chunck_size=256, 
+            busy_chunck_size=192, 
             use_batch_decode=True,
             use_speculative=True,
             spec_k=4,
