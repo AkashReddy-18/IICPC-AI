@@ -3,15 +3,26 @@ import torch
 from transformers import DynamicCache
 from transformers.cache_utils import Cache
 
-class SlotKVCache(Cache):
-    """A single pre-allocated KV chunk (slot) carved from KVMemoryPool."""
-    def __init__(self, pool, slot_idx: int):
-        super().__init__()
-        self.pool=pool
-        self.slot_idx=slot_idx
-        self.k_slot=pool.k_pool[slot_idx]
-        self.v_slot=pool.v_pool[slot_idx]
-        self.layer_lens=[0]*pool.num_layers#tracks howmany tokens written into this chunk
+try:
+    from transformers.cache_utils import DynamicLayer
+except ImportError:
+    DynamicLayer=object
+
+class SlotKVLayer(DynamicLayer):
+    """One transformer layer inside a pre-allocated KV slot."""
+
+    def __int__(self, k_layer:torch.Tensor, v_layer:torch.Tensor, max_seq_len: int):
+        if DynamicLayer is not object:
+            super().__init__()
+        self.k_layer = k_layer  # shape: (1, kv_heads, max_seq_len, head_dim)
+        self.v_layer = v_layer
+        self.max_seq_len = max_seq_len
+        self.cur_len = 0
+        self.dtype = k_layer.dtype
+        self.device = k_layer.device
+        self.is_initialized = True
+        self.keys = self.k_layer[:, :, :0, :]
+        self.values = self.v_layer[:, :, :0, :]
 
     def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
         cur=self.layer_lens[layer_idx]
@@ -21,14 +32,13 @@ class SlotKVCache(Cache):
             raise RuntimeError(
                 f"KV slot overflow: {new_len} > max_seq_len={self.pool.max_seq_len}"
             )
-        self.k_slot[layer_idx, :, :, cur:new_len, :].copy_(key_states)
-        self.v_slot[layer_idx, :, :, cur:new_len, :].copy_(value_states)
-        self.layer_lens[layer_idx]=new_len
-        return (
-            self.k_slot[layer_idx, :, :, :new_len, :],
-            self.v_slot[layer_idx, :, :, :new_len, :],
-        )
-
+        self.k_layer[layer_idx, :, :, cur:new_len, :].copy_(key_states)#copying the contents in respective sector
+        self.v_layer[layer_idx, :, :, cur:new_len, :].copy_(value_states)
+        self.cur_len=new_len
+        self.keys=self.k_layer[:, :, :new_len, :]#updating keys 
+        self.values=self.v_layer[:, :, :new_len, :]
+        return self.keys, self.values
+    
     def get_seq_length(self, layer_idx = 0)-> int:#tells how many past tokens are already cached so 
         #it computes right RoPE positions
         return self.layer_lens[layer_idx]
@@ -37,13 +47,35 @@ class SlotKVCache(Cache):
         return self.pool.max_seq_len
 
     def crop(self, max_length:int):#Instant O(1) rollback for speculative decoding later
-        for i in range(len(self.layer_lens)):
-            if self.layer_lens[i]>max_length:
-                self.layer_lens[i]=max_length
+        if self.cur_len > max_length:
+            self.cur_len = max_length
+            self.keys = self.k_layer[:, :, :max_length, :]
+            self.values = self.v_layer[:, :, :max_length, :]
 
     def reset(self):
-        for i in range(len(self.layer_lens)):
-            self.layer_lens[i]=0
+        self.cur_len = 0
+        self.keys = self.k_layer[:, :, :0, :]
+        self.values = self.v_layer[:, :, :0, :]
+
+class SlotKVCache(Cache):
+    """A single pre-allocated KV chunk (slot) carved from KVMemoryPool."""
+    def __init__(self, pool, slot_idx: int):
+        super().__init__()
+        self.pool=pool
+        self.slot_idx=slot_idx
+        layers=[
+            SlotKVLayer(
+                pool.k_pool[slot_idx, i],
+                pool.v_pool[slot_idx, i],
+                pool.max_seq_len,
+            )
+            for i in range(pool.num_layers)
+        ]
+        super().__init__(layers=layers)
+
+    def reset(self):
+        for layer in self.layers:
+            layer.reset() 
 
 class KVMemoryPool:
     """Pre-allocates one dedicated KV-cache GPU block and divides it into `num_slots` chunks."""
