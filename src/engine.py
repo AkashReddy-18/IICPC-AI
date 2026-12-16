@@ -20,7 +20,7 @@ class RequestState:
         return self.emitted>=self.output_tokens
 
 class PrefillDecodeEngine:
-    def __init__(self, context, idle_chunk_size=256, busy_chunck_size=64):
+    def __init__(self, context, idle_chunk_size=512, busy_chunck_size=128, use_batch_decode=True):
         self.target=context.target
         self.device=context.device
         self.max_active=context.max_active
@@ -81,7 +81,7 @@ class PrefillDecodeEngine:
 
     @torch.inference_mode()
     def decode_batch(self, states, emit):
-        if len(states)==1 or not hasattr(self.target, "config"):
+        if not self.use_batch_decode or len(states)==1 or not hasattr(self.target, "config"):
             for state in states:
                 self.decode(state, emit)
             return
