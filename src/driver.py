@@ -18,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.baseline import BaselineEngine
 from submission import make_engine
+from src.tracking import save_and_compare
 
 MODEL_ID="Qwen/Qwen2.5-1.5B"
 REVISION="8faed761d45a263340a0528343f099c05c9a4323"
@@ -200,6 +201,7 @@ def main()->None:
         "workloads":{"burst":{}, "pressure":{}},
     }
 
+    summary={"burst": {}, "pressure": {}}
     for wname in ["burst", "pressure"]:
         print(f"\n=== Workload: {wname} ===")
         for variant in ["baseline", "optimized", "ablation"]:
@@ -234,6 +236,14 @@ def main()->None:
                 f"p95_TTFT={med_ttft:.1f} ms | "
                 f"peak_MiB={med_mib:.1f}"
             )
+
+            variant_summary={  
+                "exact": exact_trials,
+                "makespan": round(med_makespan, 1),
+                "p95_TTFT": round(med_ttft, 1),
+                "peak_MiB": round(med_mib, 1),
+            }
+
             if wname=="pressure":
                 med_gap=statistics.median(s["p95_worst_gap_ms"] for s in summaries)
                 line+=f" | p95_worst_gap_ms={med_gap:.1f}ms"
@@ -246,6 +256,7 @@ def main()->None:
     out_file=result_dir/"practice.json"
     out_file.write_text(json.dumps(output, indent=2))
     print(f"\nsaved {out_file}")
+    save_and_compare(summary, tag="kv_pool_v1")
 
 if __name__=="__main__":
     main()
