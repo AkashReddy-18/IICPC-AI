@@ -32,14 +32,14 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
         return PrefillDecodeEngine(
             context,
             idle_chunk_size=512,
-            busy_chunck_size=192,
+            busy_chunck_size=256,
             use_batch_decode=True,
             use_speculative=False,
         )
     return PrefillDecodeEngine(
         context,
         idle_chunk_size=512,
-        busy_chunck_size=192,
+        busy_chunck_size=256,
         use_batch_decode=True,
         use_speculative=True,
         spec_k=4,
