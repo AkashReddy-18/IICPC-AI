@@ -20,6 +20,9 @@ class RequestState:
     def is_done(self):
         return self.emitted>=self.output_tokens
 
+    def rem_prefill(self):
+        return len(self.prompt_ids)-self.prefill_pos
+
 class PrefillDecodeEngine:
     def __init__(
             self,
@@ -288,14 +291,17 @@ class PrefillDecodeEngine:
         #prefill phase
         busy=decoding_count>0
         chunk_size=self.busy_chunk_size if decoding_count>0 else self.idle_chunk_size
-        for state in self.active:
-            if not state.is_decoding():
-                if busy:
-                    self.busy_chunk_uses+=1
-                else:
-                    self.idle_chunk_uses+=1
-                self.prefill(state, chunk_size, emit)
-                break
+        prefilling_states=[
+            state for state in self.active
+            if not state.is_decoding()
+        ]
+        if prefilling_states:
+            state=min(prefilling_states, key=lambda s:s.rem_prefill())
+            if busy:
+                self.busy_chunk_uses+=1
+            else:
+                self.idle_chunk_uses+=1
+            self.prefill(state, chunk_size, emit)
 
         running=[]
         for state in self.active:
