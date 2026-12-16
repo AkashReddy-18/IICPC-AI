@@ -3,3 +3,4 @@ __pycache__/
 colab.ipynb
 public-inputs.json
 results/
+benchmark/setup_t4.py
