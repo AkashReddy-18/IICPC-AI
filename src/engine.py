@@ -25,14 +25,15 @@ class RequestState:
 
 class PrefillDecodeEngine:
     def __init__(
-            self,
-            context, 
-            idle_chunk_size=512, 
-            busy_chunck_size=192, 
-            use_batch_decode=True,
-            use_speculative=True,
-            spec_k=4,
-            ngram_size=3
+        self,
+        context, 
+        idle_chunk_size=512, 
+        busy_chunck_size=192, 
+        use_batch_decode=True,
+        use_speculative=True,
+        use_batch_prefill=True,
+        spec_k=8,
+        ngram_size=4
     ):
         self.target=context.target
         self.device=context.device
@@ -42,6 +43,7 @@ class PrefillDecodeEngine:
         self.busy_chunk_size=busy_chunck_size
         self.use_batch_decode=use_batch_decode
         self.use_speculative=use_speculative
+        self.use_batch_prefill=use_batch_prefill
         self.spec_k=spec_k
         self.ngram_size=ngram_size
 
@@ -273,6 +275,95 @@ class PrefillDecodeEngine:
             state.emitted+=1
             emit(state.request_id, next_token)
 
+    @torch.inference_mode()
+    def prefill_batch(self, batch_states, batch_chunks, emit):
+        if len(batch_states)==1 or not hasattr(self.target, "config"):
+            for state, chunk in zip(batch_states, batch_chunks):
+                self.prefill(state, len(chunk), emit)
+            return
+        B=len(batch_states)
+        cfg=self.target.config
+        num_layers=cfg.num_hidden_layers
+        past_lens=[s.cache.get_seq_length() for s in batch_states]#How many prompt tokens each request has already prefilled in earlier steps
+        q_lens=[len(c) for c in batch_chunks]#How many new prompt tokens each request is prefilling in this step.
+        max_past=max(past_lens)
+        max_q=max(q_lens)
+
+        batch_cache=None
+        if max_past>0:#Padding....
+            batch_cache=DynamicCache()
+            num_kv_heads=getattr(cfg, "num_key_value_heads", cfg.num_attention_heads)
+            head_dim=getattr(cfg, "head_dim", cfg.hidden_size//cfg.num_attention_heads)
+            dtype=next(self.target.parameters()).dtype
+
+            for layer_idx in range(num_layers):
+                k_list, v_list=[], []
+                for s, p_len in zip(batch_states, past_lens):
+                    if p_len==0:#Brand new requests have no KV tensors yet..
+                        zeros=torch.zeros(
+                            (1, num_kv_heads, max_past, head_dim),
+                            dtype=dtype,
+                            device=self.device
+                        )
+                        k_list.append(zeros)
+                        v_list.append(zeros.clone())
+                    else:#partially filled gets paded.
+                        k, v=self._get_layer_kv(s.cache, layer_idx)
+                        pad=max_past-p_len
+                        if pad>0:
+                            pad_shape=(1, k.shape[1], pad, k.shape[3])
+                            zeros=torch.zeros(pad_shape, dtype=k.dtype, device=k.device)
+                            k=torch.cat([zeros, k], dim=2)
+                            v=torch.cat([zeros, v], dim=2)
+                        k_list.append(k)
+                        v_list.append(v)
+                batch_cache.update(
+                    torch.cat(k_list, dim=0),
+                    torch.cat(v_list, dim=0),
+                    layer_idx
+                )
+        rows=[c+[0]*(max_q-len(c)) for c in batch_chunks]
+        input_ids=torch.tensor(rows, dtype=torch.long, device=self.device)
+
+        attention_mask=torch.zeros(
+            (B, max_past+max_q), dtype=torch.long, device=self.device
+        )
+        for b, (p_len, q_len) in enumerate(zip(past_lens, q_lens)):
+            attention_mask[b, max_past-p_len:max_past+q_len]=1#For request b, every column in [max_past - p_len : max_past + q_len] is 1
+
+        position_ids=torch.tensor(
+            [[p_len+i if i< q_len else 0 for i in range(max_q)] for p_len, q_len in zip(past_lens, q_lens)],
+            dtype=torch.long,
+            device=self.device,
+        )
+
+        out=self.target(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=batch_cache,
+            use_cache=True,
+        )
+        self.prefill_forwards+=1
+
+        for layer_idx in range(num_layers):
+            k_batched, v_batched=self._get_layer_kv(out.past_key_values, layer_idx)
+            for b, (state, q_len) in enumerate(zip(batch_states, q_lens)):
+                state.cache.update(
+                    k_batched[b:b+1, :, max_past:max_past+q_len, :].contiguous(),
+                    v_batched[b:b+1, :, max_past:max_past+q_len, :].contiguous(),
+                    layer_idx,
+                )
+
+        for b, (state, q_len) in enumerate(zip(batch_states, q_lens)):
+            state.prefill_pos+=q_len
+            if state.is_decoding():
+                next_token=int(torch.argmax(out.logits[b, q_len-1, :]).item())
+                state.last_token_id=next_token
+                state.history.append(next_token)
+                state.emitted+=1
+                emit(state.request_id, next_token)
+
     def step(self, arrivals, emit):
         self.admit_requests(arrivals)#send new requests to waiting queue
 
@@ -296,12 +387,27 @@ class PrefillDecodeEngine:
             if not state.is_decoding()
         ]
         if prefilling_states:
-            state=min(prefilling_states, key=lambda s:s.rem_prefill())
+            prefilling_states.sort(key=lambda s: s.rem_prefill())
             if busy:
                 self.busy_chunk_uses+=1
             else:
                 self.idle_chunk_uses+=1
-            self.prefill(state, chunk_size, emit)
+            
+            if self.use_batch_prefill:
+                budget=chunk_size
+                batch_states,batch_chunks=[], []
+                for s in prefilling_states:
+                    take=min(s.rem_prefill(), budget)#Greedily slices as many tokens as fit in the remaining budget from each waiting request
+                    if take<=0:
+                        break
+                    batch_states.append(s)
+                    batch_chunks.append(s.prompt_ids[s.prefill_pos:s.prefill_pos+take])
+                    budget-=take
+                    if budget==0:
+                        break
+                self.prefill_batch(batch_states, batch_chunks, emit)
+            else:
+                self.prefill(prefilling_states[0], chunk_size, emit)
 
         running=[]
         for state in self.active:

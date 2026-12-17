@@ -34,7 +34,10 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
             idle_chunk_size=512,
             busy_chunck_size=192,
             use_batch_decode=True,
-            use_speculative=False,
+            use_speculative=True,
+            use_batch_prefill=False,
+            spec_k=8,
+            ngram_size=4,
         )
     return PrefillDecodeEngine(
         context,
@@ -42,7 +45,8 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
         busy_chunck_size=192,
         use_batch_decode=True,
         use_speculative=True,
-        spec_k=10,
-        ngram_size=3,
+        use_batch_prefill=True,
+        spec_k=8,
+        ngram_size=4,
     )
     raise NotImplementedError("Implement the optimized and ablation variants.")
