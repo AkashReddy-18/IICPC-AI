@@ -35,7 +35,8 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
             busy_chunck_size=192,
             use_batch_decode=True,
             use_speculative=True,
-            use_batch_prefill=False,
+            use_batch_prefill=True,
+            use_persistent_cache=False,
             spec_k=8,
             ngram_size=4,
         )
@@ -46,6 +47,7 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
         use_batch_decode=True,
         use_speculative=True,
         use_batch_prefill=True,
+        use_persistent_cache=True,
         spec_k=8,
         ngram_size=4,
     )
