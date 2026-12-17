@@ -63,6 +63,7 @@ class PrefillDecodeEngine:
         self.batch_states=[]#list of request states
         self.batch_mask=None#A (B, cache_len) tensor of 1s (valid tokens) and 0s (left-padding or rejected speculative draft holes).
         self.batch_pos=[]#holding each requests true logical token count
+        self.batch_spans=[]
 
     @staticmethod
     def _get_layer_kv(cache, layer_idx:int):
@@ -272,6 +273,15 @@ class PrefillDecodeEngine:
         self.batch_states=[]
         self.batch_mask=None
         self.batch_pos=[]
+        self.batch_spans=[]
+
+    @staticmethod
+    def _append_span(spans: list[tuple[int, int]], start:int, width:int)->None:
+        if spans and spans[-1][1]==start:#If the new valid tokens begin right where the previous valid span ended 
+            #(no hole in between), merge them into one single tuple
+            spans[-1]=(spans[-1][0], start+width)
+        else:
+            spans.append((start, start+width))
 
     def _sync_persistent_cache(self, decodings_states):
         """Syncs self.batch_cache with decoding_states: zero-copy when unchanged,
@@ -288,46 +298,77 @@ class PrefillDecodeEngine:
         old_cache=self.batch_cache
         old_mask=self.batch_mask
         old_pos=self.batch_pos
+        old_spans=self.batch_spans
         old_index={id(s): i for i, s in enumerate(self.batch_states)}#maps each state objects memory identity to its row index
         num_layers=self.target.config.num_hidden_layers
 
         if old_cache is not None and all(id(s) in old_index for s in decodings_states):#true only if every request in decoding states already in old cache
-            dead_cols=old_mask.shape[1]-max(old_pos[old_index[id(s)]] for s in decodings_states)
+            keep_idx=[old_index[id(s)] for s in decodings_states]#Row indices of the requests that are still decoding.
+            first_one=min(old_spans[i][0][0] for i in keep_idx)#first col containing one, before this gets sliced
+            trimmed_width=old_mask.shape[1]-first_one#Calculates how many wasted columns will remain after trimming the left edge
+            dead_cols=trimmed_width-max(old_pos[i] for i in keep_idx)
             if dead_cols<=48:#drop the rows of finished requests in one GPU operation.
-                keep_idx=[old_index[id(s)] for s in decodings_states]
-                keep_idx_t=torch.tensor(keep_idx, dtype=torch.long, device=self.device)
-                new_mask=old_mask.index_select(0, keep_idx_t)
-
-                col_any=new_mask.any(dim=0)#If the finished request happened to be the longest one, 
-                #the surviving rows now share useless all-zero padding columns on the left
-                first_one=int(col_any.nonzero(as_tuple=False)[0].item()) if col_any.any() else 0#first col containing one, before this gets sliced
                 new_cache=DynamicCache()
-
-                for layer_idx in range(num_layers):
-                    k_old, v_old=self._get_layer_kv(old_cache, layer_idx)
-                    new_cache.update(
-                        k_old.index_select(0, keep_idx_t)[:, :, first_one:, :].contiguous(),
-                        v_old.index_select(0, keep_idx_t)[:, :, first_one:, :].contiguous(),
-                        layer_idx,
-                    )
+                if len(keep_idx)==1:
+                    idx=keep_idx[0]
+                    new_mask=old_mask[idx:idx+1, first_one:].contiguous()
+                    for layer_idx in range(num_layers):
+                        k_old, v_old=self._get_layer_kv(old_cache, layer_idx)
+                        new_cache.update(
+                            k_old[idx:idx+1, :, first_one:, :].contiguous(),
+                            v_old[idx:idx+1, :, first_one:, :].contiguous(),
+                            layer_idx,
+                        )
+                else:
+                    keep_idx_t=torch.tensor(keep_idx, dtype=torch.long, device=self.device)
+                    new_mask=old_mask.index_select(0, keep_idx_t)[:, first_one:].contiguous()
+                    for layer_idx in range(num_layers):
+                        k_old, v_old=self._get_layer_kv(old_cache, layer_idx)
+                        new_cache.update(
+                            k_old.index_select(0, keep_idx_t)[:, :, first_one:, :].contiguous(),
+                            v_old.index_select(0, keep_idx_t)[:, :, first_one:, :].contiguous(),
+                            layer_idx,
+                        )
                 self.batch_cache=new_cache
                 self.batch_states=list(decodings_states)
-                self.batch_mask=new_mask[:, first_one:].contiguous()
+                self.batch_mask=new_mask
                 self.batch_pos=[old_pos[i] for i in keep_idx]
+                self.batch_spans=[
+                    [(c0-first_one, c1-first_one) for c0, c1 in old_spans[i]]
+                    for i in keep_idx
+                ]
                 return
             
 
         B=len(decodings_states)
+        if B==1 and (old_cache is None or id(decodings_states[0]) not in old_index):
+            s=decodings_states[0]
+            length=s.cache.get_seq_length()
+            self.batch_cache=s.cache
+            s.cache=None
+            self.batch_states=[s]
+            self.batch_mask=torch.ones((1, length), dtype=torch.long, device=self.device)
+            self.batch_pos=[length]
+            self.batch_spans=[[(0, length)]]
+            return
+
         new_pos=[]
-        valid_indices=[]
+        row_plan=[]
         for s in decodings_states:
             if old_cache is not None and id(s) in old_index:
                 old_b=old_index[id(s)]
                 new_pos.append(old_pos[old_b])
-                valid_indices.append(old_mask[old_b].nonzero(as_tuple=False).squeeze(-1))#the exact column where its real tokens live
+                spans=old_spans[old_b]
+                if len(spans)==1:
+                    c0, c1=spans[0]
+                    row_plan.append(("slice", old_b, c0, c1))
+                else:
+                    cols=[c for c0, c1 in spans for c in range(c0, c1)]#Expands its valid column indices in Python
+                    idx_t=torch.tensor(cols, dtype=torch.long, device=self.device)
+                    row_plan.append(("gather", old_b, idx_t, None))
             else:
                 new_pos.append(s.cache.get_seq_length())
-                valid_indices.append(None)
+                row_plan.append(("new", None, None, None))#Newly prefilled request whose KV still sits in s.cache.
         max_len=max(new_pos)
         if old_cache is not None and id(decodings_states[0]) in old_index:
             sample_k, _=self._get_layer_kv(old_cache, 0)
@@ -344,12 +385,17 @@ class PrefillDecodeEngine:
                 self._get_layer_kv(old_cache, layer_idx) if old_cache is not None else (None, None)
             )
 
-            for b, (s, length, v_idx) in enumerate(zip(decodings_states, new_pos, valid_indices)):
+            for b, (s, length, plan) in enumerate(zip(decodings_states, new_pos, row_plan)):
                 start=max_len-length
-                if v_idx is not None:
-                    old_b=old_index[id(s)]
-                    k_out[b, :, start:, :]=k_old_all[old_b].index_select(1, v_idx)
-                    v_out[b, :, start:, :]=v_old_all[old_b].index_select(1, v_idx)
+                mode=plan[0]
+                if mode=="slice":
+                    _, old_b, c0, c1=plan
+                    k_out[b, :, start:, :]=k_old_all[old_b, :, c0:c1, :]
+                    v_out[b, :, start:, :]=v_old_all[old_b, :, c0:c1, :]
+                elif mode=="gather":
+                    _, old_b, idx_t, _=plan
+                    k_out[b, :, start:, :]=k_old_all[old_b].index_select(1, idx_t)
+                    v_out[b, :, start:, :]=v_old_all[old_b].index_select(1, idx_t)
                 else:
                     k_s, v_s=self._get_layer_kv(s.cache, layer_idx)
                     k_out[b, :, start:, :]=k_s[0]
@@ -360,13 +406,17 @@ class PrefillDecodeEngine:
             s.cache=None
 
         new_mask=torch.zeros((B, max_len), dtype=torch.long, device=self.device)
+        new_spans=[]
         for b, length in enumerate(new_pos):
-            new_mask[b, max_len-length:]=1
+            start=max_len-length
+            new_mask[b, start:]=1
+            new_spans.append([(start, max_len)])
 
         self.batch_cache=new_cache
         self.batch_states=list(decodings_states)
         self.batch_mask=new_mask
         self.batch_pos=new_pos
+        self.batch_spans=new_spans
 
     @torch.inference_mode()
     def decode_persistent(self, states, emit):
@@ -406,6 +456,8 @@ class PrefillDecodeEngine:
             self.batch_cache=out.past_key_values#keeps the updated cache directly in place
             self.batch_mask=full_mask
             self.batch_pos=[p+1 for p in self.batch_pos]#no speculative decoding so the model processes exactly 1 real token
+            for b in range(B):#Every request appended 1 valid token starting at column cache_len.
+                self._append_span(self.batch_spans[b], cache_len, 1)
 
             next_tokens=torch.argmax(out.logits[:, -1, :], dim=-1).tolist()
             for state, next_token in zip(states, next_tokens):
@@ -466,6 +518,7 @@ class PrefillDecodeEngine:
             if keep<K+1:
                 full_mask[b, cache_len+keep:]=0
             self.batch_pos[b]+=keep
+            self._append_span(self.batch_spans[b], cache_len, keep)
 
         self.batch_mask=full_mask
 
