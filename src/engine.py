@@ -33,6 +33,7 @@ class PrefillDecodeEngine:
         use_speculative=True,
         use_batch_prefill=True,
         use_persistent_cache=True,
+        use_selective_lm_head=True,
         spec_k=8,
         ngram_size=4
     ):
@@ -46,6 +47,7 @@ class PrefillDecodeEngine:
         self.use_speculative=use_speculative
         self.use_batch_prefill=use_batch_prefill
         self.use_persistent_cache=use_persistent_cache
+        self.use_selective_lm_head=use_selective_lm_head
         self.spec_k=spec_k
         self.ngram_size=ngram_size
 
@@ -97,8 +99,21 @@ class PrefillDecodeEngine:
             self.active.append(state)
 
     @torch.inference_mode()
-    def run_model(self, state, token_ids):
+    def run_model(self, state, token_ids, need_logits=True):
         input_ids=torch.tensor([token_ids], dtype=torch.long, device=self.device)
+
+        if self.use_selective_lm_head and hasattr(self.target, "model") and hasattr(self.target, "lm_head"):
+            out=self.target.model(
+                input_ids=input_ids,
+                past_key_values=state.cache,  
+                use_cache=True,  
+            )
+            state.cache=out.past_key_values
+            if not need_logits:
+                return None
+            last_hidden=out.last_hidden_state[0, -1:, :]
+            last_logits=self.target.lm_head(last_hidden)[0]#Projects just that 1 vector into 151,936 vocab logits
+            return int(torch.argmax(last_logits).item())
 
         out=self.target(
             input_ids=input_ids,
@@ -107,6 +122,8 @@ class PrefillDecodeEngine:
         )
         state.cache=out.past_key_values
 
+        if not need_logits:
+            return None
         last_logits=out.logits[0, -1, :]#to get next token from previous tokens
         next_token=int(torch.argmax(last_logits).item())
         return next_token
@@ -522,13 +539,15 @@ class PrefillDecodeEngine:
 
         self.batch_mask=full_mask
 
+    #================ Prefill ================
     def prefill(self, state, chunk_size, emit):
         """S3 Prefill: feed a chunk of prompt to fill KV cache."""
         start=state.prefill_pos
         end=start+chunk_size
         chunk=state.prompt_ids[start:end]
+        will_finish=(start+len(chunk))>=len(state.prompt_ids)#Checks if this chunk reaches the end of state.prompt_ids
 
-        next_token=self.run_model(state, chunk)
+        next_token=self.run_model(state, chunk, need_logits=will_finish)
         self.prefill_forwards+=1
         state.prefill_pos+=len(chunk)
 
@@ -600,13 +619,28 @@ class PrefillDecodeEngine:
             device=self.device,
         )
 
-        out=self.target(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            past_key_values=batch_cache,
-            use_cache=True,
-        )
+        use_backbone=(
+            self.use_selective_lm_head 
+            and hasattr(self.target, "model") 
+            and hasattr(self.target, "lm_head")
+        )#lm_head just assign the score to all the vocab_words and argmax picks the probable one..
+
+        if use_backbone:
+            out=self.target.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=batch_cache,
+                use_cache=True,
+            )
+        else:
+            out=self.target(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=batch_cache,
+                use_cache=True,
+            )
         self.prefill_forwards+=1
 
         for layer_idx in range(num_layers):
@@ -618,14 +652,34 @@ class PrefillDecodeEngine:
                     layer_idx,
                 )
 
+        finish_rows=[]
+        finish_cols=[]
         for b, (state, q_len) in enumerate(zip(batch_states, q_lens)):
             state.prefill_pos+=q_len
             if state.is_decoding():
-                next_token=int(torch.argmax(out.logits[b, q_len-1, :]).item())
-                state.last_token_id=next_token
-                state.history.append(next_token)
+                finish_rows.append(b)
+                finish_cols.append(q_len-1)
+
+        if finish_rows:#we only use lm_head on last token in prefill.. 
+            #so that decode again runs target.model and assigns score use lm_head
+            if use_backbone:
+                row_idx=torch.tensor(finish_rows, dtype=torch.long, device=self.device)
+                col_idx=torch.tensor(finish_cols, dtype=torch.long, device=self.device)
+                last_hidden=out.last_hidden_state[row_idx, col_idx, :]
+                finish_logits=self.target.lm_head(last_hidden)
+                next_tokens=torch.argmax(finish_logits, dim=-1).tolist()
+            else:
+                next_tokens=[
+                    int(torch.argmax(out.logits[b, col, :]).item())
+                    for b, col in zip(finish_rows, finish_cols)
+                ]
+            for b, next_token in zip(finish_rows, next_tokens):
+                state=batch_states[b]
+                tok=int(next_token)
+                state.last_token_id=tok
+                state.history.append(tok)
                 state.emitted+=1
-                emit(state.request_id, next_token)
+                emit(state.request_id, tok)
 
     def step(self, arrivals, emit):
         self.admit_requests(arrivals)#send new requests to waiting queue
