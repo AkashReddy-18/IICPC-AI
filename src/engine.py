@@ -35,6 +35,7 @@ class PrefillDecodeEngine:
         use_persistent_cache=True,
         use_selective_lm_head=True,
         use_mixed_batching=True,
+        use_mixed_cache=True,
         spec_k=8,
         ngram_size=4
     ):
@@ -50,6 +51,7 @@ class PrefillDecodeEngine:
         self.use_persistent_cache=use_persistent_cache
         self.use_selective_lm_head=use_selective_lm_head
         self.use_mixed_batching=use_mixed_batching
+        self.use_mixed_cache=use_mixed_cache
         self.spec_k=spec_k
         self.ngram_size=ngram_size
 
@@ -68,6 +70,13 @@ class PrefillDecodeEngine:
         self.batch_mask=None#A (B, cache_len) tensor of 1s (valid tokens) and 0s (left-padding or rejected speculative draft holes).
         self.batch_pos=[]#holding each requests true logical token count
         self.batch_spans=[]
+
+        # Persistent mixed B=1 KV state
+        self.mixed_cache=None#The single flat B = 1 DynamicCache holding KV tensors of shape 
+        #(1, num_kv_heads, mixed_len, head_dim) shared by all active requests
+        self.mixed_spans={}#Maps each request's id(s) to a list of (start, end) column tuples inside self.mixed_cache that belong to that request.
+        self.mixed_pos={}#Maps id(s) to that request's true logical token count
+        self.mixed_len=0#Total physical column width of self.mixed_cache
 
     @staticmethod
     def _get_layer_kv(cache, layer_idx:int):
@@ -721,10 +730,144 @@ class PrefillDecodeEngine:
                         )
         self._clear_persistent_cache()
 
+    def _clear_mixed_cache(self):
+        self.mixed_cache=None
+        self.mixed_spans={}
+        self.mixed_pos={}
+        self.mixed_len=0
+
+    def _unpack(self, states):#unpacking from mixed to states
+        if self.mixed_cache is None:
+            return
+        to_unpack=[]
+        for s in states:
+            rid=id(s)
+            if rid in self.mixed_spans:
+                spans=self.mixed_spans[rid]
+                s.cache=DynamicCache()
+                if len(spans)==1:
+                    c0, c1=spans[0]
+                    to_unpack.append((s, "slice", c0, c1))
+                elif len(spans)>1:
+                    cols=[c for c0, c1 in spans for c in range(c0, c1)]
+                    idx_t=torch.tensor(cols, dtype=torch.long, device=self.device)
+                    to_unpack.append((s, "gather", idx_t, None))
+
+        if to_unpack:
+            #Loops through all 28 layers once, extracting each request's clean valid KV into its own s.cache, then immediately frees self.mixed_cache.
+            num_layers=self.target.config.num_hidden_layers
+            for layer_idx in range(num_layers):
+                k_all, v_all=self._get_layer_kv(self.mixed_cache, layer_idx)
+                for s, mode, a, b in to_unpack:
+                    if mode=="slice":
+                        s.cache.update(
+                            k_all[:, :, a:b, :].contiguous(),
+                            v_all[:, :, a:b, :].contiguous(),
+                            layer_idx,
+                        )
+                    else:
+                        s.cache.update(
+                            k_all.index_select(2, a).contiguous(),
+                            v_all.index_select(2, a).contiguous(),
+                            layer_idx,
+                        )
+        self._clear_mixed_cache()
+
+    def _sync_mixed_cache(self, all_states):
+        active_ids={id(s) for s in self.active}
+        for rid in list(self.mixed_spans.keys()):#Removes metadata for any request that finished on a prior step
+            if rid not in active_ids:
+                del self.mixed_spans[rid]
+                del self.mixed_pos[rid]
+
+        num_layers=self.target.config.num_hidden_layers
+        if self.mixed_cache is not None:
+            if not self.mixed_spans:
+                self._clear_mixed_cache()
+            else:
+                dead_cols=self.mixed_len-sum(self.mixed_pos.values())
+                if dead_cols>256:
+                    live_states=[s for s in self.active if id(s) in self.mixed_spans]#Preserves all active requests—
+                    #even a prefilling request that didn't receive chunk budget on this specific step—so its earlier KV is never dropped.
+                    cols=[]
+                    new_spans={}
+                    cursor=0
+                    for s in live_states:#Packs all live columns tightly into new_cache with one index_select per layer and 
+                        #resets every request to a single contiguous span [(start, cursor)]
+                        rid=id(s)
+                        start=cursor
+                        for c0, c1 in self.mixed_spans[rid]:
+                            cols.extend(range(c0, c1))
+                            cursor+=(c1-c0)
+                        new_spans[rid]=[(start, cursor)]
+
+                    idx_t=torch.tensor(cols, dtype=torch.long, device=self.device)
+                    new_cache=DynamicCache()
+                    for layer_idx in range(num_layers):
+                        k_old, v_old=self._get_layer_kv(self.mixed_cache, layer_idx)
+                        new_cache.update(
+                            k_old.index_select(2, idx_t).contiguous(),
+                            v_old.index_select(2, idx_t).contiguous(),
+                            layer_idx,
+                        )
+                    self.mixed_cache=new_cache
+                    self.mixed_spans=new_spans
+                    self.mixed_len=cursor
+
+        to_ingest=[]
+        ingest_lens=[]
+        for s in all_states:
+            if id(s) not in self.mixed_spans and s.cache is not None:#Checks if any participating request still holds past KV in s.cache 
+                p_len=s.cache.get_seq_length()
+                if p_len>0:
+                    to_ingest.append(s)
+                    ingest_lens.append(p_len)
+
+        if not to_ingest:
+            return
+
+        if self.mixed_cache is None and len(to_ingest)==1:#if mixed_cache is empty and only 1 request has past KV, 
+            #adopts s.cache directly without allocating or concatenating anything.
+            s=to_ingest[0]
+            p_len=ingest_lens[0]
+            self.mixed_cache=s.cache
+            s.cache=None
+            self.mixed_spans[id(s)]=[(0, p_len)]
+            self.mixed_pos[id(s)]=p_len
+            self.mixed_len=p_len
+            return
+
+        new_cache=DynamicCache()
+        for layer_idx in range(num_layers):#Concatenates any existing self.mixed_cache with the to_ingest caches along dim=2
+            k_list, v_list=[], []
+            if self.mixed_cache is not None:
+                k_cur, v_cur=self._get_layer_kv(self.mixed_cache, layer_idx)
+                k_list.append(k_cur)
+                v_list.append(v_cur)
+            for s in to_ingest:
+                k_s, v_s=self._get_layer_kv(s.cache, layer_idx)
+                k_list.append(k_s)
+                v_list.append(v_s)
+            new_cache.update(
+                torch.cat(k_list, dim=2),
+                torch.cat(v_list, dim=2),
+                layer_idx,
+            )
+
+        cursor=self.mixed_len
+        for s, p_len in zip(to_ingest, ingest_lens):##records each ingested request's span and logical length, 
+            #and sets s.cache = None so VRAM never holds duplicate copies.
+            self.mixed_spans[id(s)]=[(cursor, cursor+p_len)]
+            self.mixed_pos[id(s)]=p_len
+            s.cache=None
+            cursor+=p_len
+        self.mixed_cache=new_cache
+        self.mixed_len=cursor
+
+    @torch.inference_mode()
     @torch.inference_mode()
     def step_mixed(self, decoding_states, prefill_states, prefill_chunks, emit):
         self._unpack_persistent_to_states(decoding_states)
-        num_layers=self.target.config.num_hidden_layers
 
         drafts_per_req=[]
         for s in decoding_states:#Ensures all decoding states have their KV in s.cache
@@ -737,15 +880,8 @@ class PrefillDecodeEngine:
                 drafts_per_req.append([])
 
         all_states=list(decoding_states)+list(prefill_states)#Orders all decoding requests first, followed by all prefilling requests.
-        past_lens=[s.cache.get_seq_length() for s in all_states]#How many past KV tokens each request already has
-        past_ranges=[]#Records the exact [p0, p1) column interval where each request's past KV will sit 
-        #once concatenated into one flat B = 1 tensor of total length tot_past.
-        p_cursor=0
-
-        for p_len in past_lens:
-            past_ranges.append((p_cursor, p_cursor+p_len))
-            p_cursor+=p_len
-        tot_past=p_cursor
+        self._sync_mixed_cache(all_states)#Replaces the old per-step past_lens + 28-layer packed_cache concatenation loop with a single _sync_mixed_cache call.
+        tot_past=self.mixed_len
 
         flat_ids=[]#All new token IDs from every request laid end-to-end.
         flat_pos=[]#Each token's true RoPE position inside its own request.
@@ -755,7 +891,8 @@ class PrefillDecodeEngine:
         prefill_finish_entries=[]#Maps each finishing prefill request to its single index inside all_preds.
         q_cursor=0
 
-        for s, d, p_len in zip(decoding_states, drafts_per_req, past_lens[:len(decoding_states)]):
+        for s, d in zip(decoding_states, drafts_per_req):
+            p_len=self.mixed_pos[id(s)]#Reads each request's logical RoPE starting position directly from self.mixed_pos
             tokens=[s.last_token_id]+d
             q_len=len(tokens)
             flat_ids.extend(tokens)
@@ -768,7 +905,7 @@ class PrefillDecodeEngine:
 
         num_dec=len(decoding_states)
         for i, (s, chunk) in enumerate(zip(prefill_states, prefill_chunks)):
-            p_len=past_lens[num_dec+i]
+            p_len=self.mixed_pos.get(id(s), 0)
             q_len=len(chunk)
             flat_ids.extend(chunk)
             flat_pos.extend(range(p_len, p_len+q_len))#Appends each prefill request's chunk tokens and its true RoPE positions
@@ -780,22 +917,7 @@ class PrefillDecodeEngine:
 
         tot_q=q_cursor#Total number of new tokens being processed in this single forward pass.
 
-        packed_cache=DynamicCache()
-        for layer_idx in range(num_layers):#For each of the 28 layers, concatenates every request's past K and V along the sequence axis (dim=2) 
-            #into shape (1, num_kv_heads, tot_past, head_dim).
-            k_list, v_list=[], []
-            for s, p_len in zip(all_states, past_lens):
-                if p_len>0:
-                    k, v=self._get_layer_kv(s.cache, layer_idx)
-                    k_list.append(k)
-                    v_list.append(v)
-            packed_cache.update(
-                torch.cat(k_list, dim=2),
-                torch.cat(v_list, dim=2),
-                layer_idx,
-            )
-
-        sample_k, _=self._get_layer_kv(packed_cache, 0)
+        sample_k, _=self._get_layer_kv(self.mixed_cache, 0)
         dtype=sample_k.dtype
         min_val=torch.finfo(dtype).min
 
@@ -806,18 +928,19 @@ class PrefillDecodeEngine:
             device=self.device,
         )#(batch=1, heads=1, query_len=tot_q, key_len=tot_past+tot_q)
 
-        for (p0, p1), (q0, q1) in zip(past_ranges, q_ranges):
-            if p1>p0:
-                attn_mask[0, 0, q0:q1, p0:p1]=0.0#Unmasks this request's new query rows [q0:q1] to attend to its own past KV columns [p0:p1].
+        for s, (q0, q1) in zip(all_states, q_ranges):#Instead of unmasking one (p0, p1) block, loops over all valid (c0, c1) spans for request s.
+            #Any dead column stays at min_val and is never attended to
+            for c0, c1 in self.mixed_spans.get(id(s), ()):
+                attn_mask[0, 0, q0:q1, c0:c1]=0.0
             q_len=q1-q0
             if q_len==1:
                 attn_mask[0, 0, q0, tot_past+q0]=0.0
             else:
-                casual=torch.triu(
+                causal=torch.triu(
                     torch.full((q_len, q_len), min_val, dtype=dtype, device=self.device),
                     diagonal=1,
-                )#builds a q_len × q_len upper-triangular matrix of min_val
-                attn_mask[0, 0, q0:q1, tot_past+q0:tot_past+q1]=casual
+                )
+                attn_mask[0, 0, q0:q1, tot_past+q0:tot_past+q1]=causal
 
         input_ids=torch.tensor([flat_ids], dtype=torch.long, device=self.device)
         position_ids=torch.tensor([flat_pos], dtype=torch.long, device=self.device)
@@ -827,11 +950,13 @@ class PrefillDecodeEngine:
             input_ids=input_ids,
             attention_mask=attn_mask,
             position_ids=position_ids,
-            past_key_values=packed_cache,
+            past_key_values=self.mixed_cache,
             cache_position=cache_position,
             use_cache=True,
         )
         self.decode_forwards+=1
+        self.mixed_cache=out.past_key_values
+        self.mixed_len=tot_past+tot_q
 
         idx_t=torch.tensor(needed_idx, dtype=torch.long, device=self.device)
         selected_hidden=out.last_hidden_state[0, idx_t, :]#Gathers only the hidden states at needed_idx (all decode tokens + finishing prefill tokens)
@@ -869,26 +994,35 @@ class PrefillDecodeEngine:
                 s.emitted+=1
                 emit(s.request_id, tok)
 
-        kv_updates=[]#Pre-computes the exact [c0, c1) slice inside out.past_key_values to save for each unfinished request
+        #Pre-computes the exact [c0, c1) slice inside out.past_key_values to save for each unfinished request
+        #Replaces the entire 28-layer unpack loop with pure Python metadata updates
         for i, (s, keep) in enumerate(zip(decoding_states, dec_keeps)):#Decode requests keep only keep = accepted + 1 columns ( specualtive decoding kind )
-            if not s.is_done():
+            rid=id(s)
+            if s.is_done():#Finished requests are popped from mixed_spans and mixed_pos
+                self.mixed_spans.pop(rid, None)
+                self.mixed_pos.pop(rid, None)
+            else:#Unfinished decode requests record only [tot_past+q0, tot_past+q0+keep)—leaving any rejected speculative tokens unreferenced.
                 q0, _=q_ranges[i]
-                kv_updates.append((s, tot_past+q0, tot_past+q0+keep))
+                self._append_span(self.mixed_spans[rid], tot_past+q0, keep)
+                self.mixed_pos[rid]+=keep
 
         for i, s in enumerate(prefill_states):#Prefill requests keep their entire chunk [tot_past+q0 : tot_past+q1]
-            if not s.is_done():
+            rid=id(s)
+            if s.is_done():#initializing their dict entry if brand new
+                self.mixed_spans.pop(rid, None)
+                self.mixed_pos.pop(rid, None)
+                s.cache=None
+            else:#Unfinished prefill requests record their full chunk [tot_past+q0, tot_past+q1) and clear s.cache = None
                 q0, q1=q_ranges[num_dec+i]
-                kv_updates.append((s, tot_past+q0, tot_past+q1))
+                if rid not in self.mixed_spans:
+                    self.mixed_spans[rid]=[]
+                    self.mixed_pos[rid]=0
+                self._append_span(self.mixed_spans[rid], tot_past+q0, q1-q0)
+                self.mixed_pos[rid]+=(q1-q0)
+                s.cache=None
 
-        if kv_updates:
-            for layer_idx in range(num_layers):
-                k_all, v_all=self._get_layer_kv(out.past_key_values, layer_idx)
-                for s, c0, c1 in kv_updates:
-                    s.cache.update(
-                        k_all[:, :, c0:c1, :].contiguous(),
-                        v_all[:, :, c0:c1, :].contiguous(),
-                        layer_idx,
-                    )
+        if not self.use_mixed_cache:
+            self._unpack(self.active)
 
     def step(self, arrivals, emit):
         self.admit_requests(arrivals)#send new requests to waiting queue
@@ -933,6 +1067,7 @@ class PrefillDecodeEngine:
                     break
             self.step_mixed(decoding_states, batch_states, batch_chunks, emit)
         else:
+            self._unpack(self.active)
             if decoding_count>0:
                 if self.use_persistent_cache and self.use_batch_decode and hasattr(self.target, "config"):
                     self.decode_persistent(decoding_states, emit)
