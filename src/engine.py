@@ -2,6 +2,7 @@ from collections import deque
 import torch
 from transformers import DynamicCache
 
+
 class RequestState:
     """stores the KV cache and progress for one request."""
     def __init__(self, request_id, prompt_ids, output_tokens):
@@ -14,6 +15,7 @@ class RequestState:
         self.emitted=0
         self.last_token_id=None
         self.history=list(prompt_ids)#stores every token seen by the request so far
+
     def is_decoding(self):
         return self.prefill_pos>=len(self.prompt_ids)
 
@@ -23,12 +25,13 @@ class RequestState:
     def rem_prefill(self):
         return len(self.prompt_ids)-self.prefill_pos
 
+
 class PrefillDecodeEngine:
     def __init__(
         self,
-        context, 
-        idle_chunk_size=512, 
-        busy_chunck_size=192, 
+        context,
+        idle_chunk_size=512,
+        busy_chunck_size=192,
         use_batch_decode=True,
         use_speculative=True,
         use_batch_prefill=True,
@@ -84,17 +87,6 @@ class PrefillDecodeEngine:
             layer=cache.layers[layer_idx]
             return layer.keys, layer.values
         return cache.key_cache[layer_idx], cache.value_cache[layer_idx]
-    
-    @staticmethod
-    def _ngram_draft(history: list[int], max_draft: int, ngram_size: int)->list[int]:
-        if max_draft<=0 or len(history)<ngram_size+1:
-            return []
-        needle=history[-ngram_size:]
-        limit=len(history)-ngram_size
-        for i in range(limit-1, -1, -1):#scanning backwards to prefer freshest context match
-            if history[i:i+ngram_size]==needle:
-                return history[i+ngram_size:i+ngram_size+max_draft]#ngram - search engine, max_draft - the output we predict after the ngram is satisfied
-        return []
 
     def admit_requests(self, arrivals):
         for req in arrivals:
@@ -109,15 +101,49 @@ class PrefillDecodeEngine:
             state=self.waiting.popleft()
             self.active.append(state)
 
+    def _can_use_selective_lm_head(self):
+        return (
+            self.use_selective_lm_head
+            and hasattr(self.target, "model")
+            and hasattr(self.target, "lm_head")
+        )
+
+    def _can_use_mixed_batching(self, decoding_count, prefilling_states):
+        return (
+            self.use_mixed_batching
+            and decoding_count>0
+            and len(prefilling_states)>0
+            and self.use_batch_decode
+            and self.use_batch_prefill
+            and hasattr(self.target, "config")
+            and (
+                not self.use_selective_lm_head
+                or (hasattr(self.target, "model") and hasattr(self.target, "lm_head"))
+            )
+        )
+
+    def _select_prefill_batch(self, prefilling_states, budget):
+        batch_states, batch_chunks=[], []
+        for s in prefilling_states:
+            take=min(s.rem_prefill(), budget)#Greedily slices as many tokens as fit in the remaining budget from each waiting request
+            if take<=0:
+                break
+            batch_states.append(s)
+            batch_chunks.append(s.prompt_ids[s.prefill_pos:s.prefill_pos+take])
+            budget-=take
+            if budget==0:
+                break
+        return batch_states, batch_chunks
+
     @torch.inference_mode()
     def run_model(self, state, token_ids, need_logits=True):
         input_ids=torch.tensor([token_ids], dtype=torch.long, device=self.device)
 
-        if self.use_selective_lm_head and hasattr(self.target, "model") and hasattr(self.target, "lm_head"):
+        if self._can_use_selective_lm_head():
             out=self.target.model(
                 input_ids=input_ids,
-                past_key_values=state.cache,  
-                use_cache=True,  
+                past_key_values=state.cache,
+                use_cache=True,
             )
             state.cache=out.past_key_values
             if not need_logits:
@@ -128,8 +154,8 @@ class PrefillDecodeEngine:
 
         out=self.target(
             input_ids=input_ids,
-            past_key_values=state.cache,  
-            use_cache=True,  
+            past_key_values=state.cache,
+            use_cache=True,
         )
         state.cache=out.past_key_values
 
@@ -147,6 +173,144 @@ class PrefillDecodeEngine:
         state.history.append(next_token)
         state.emitted+=1
         emit(state.request_id, next_token)#Sends the token to the driver immediately so it records the timestamp.
+
+    #================ Prefill ================
+    def prefill(self, state, chunk_size, emit):
+        """S3 Prefill: feed a chunk of prompt to fill KV cache."""
+        start=state.prefill_pos
+        end=start+chunk_size
+        chunk=state.prompt_ids[start:end]
+        will_finish=(start+len(chunk))>=len(state.prompt_ids)#Checks if this chunk reaches the end of state.prompt_ids
+
+        next_token=self.run_model(state, chunk, need_logits=will_finish)
+        self.prefill_forwards+=1
+        state.prefill_pos+=len(chunk)
+
+        if state.is_decoding():#emit the first output token only if entire prompt is finished
+            state.last_token_id=next_token
+            state.history.append(next_token)
+            state.emitted+=1
+            emit(state.request_id, next_token)
+
+    @torch.inference_mode()
+    def prefill_batch(self, batch_states, batch_chunks, emit):
+        if not self.use_batch_prefill or len(batch_states)==1 or not hasattr(self.target, "config"):
+            for state, chunk in zip(batch_states, batch_chunks):
+                self.prefill(state, len(chunk), emit)
+            return
+        B=len(batch_states)
+        cfg=self.target.config
+        num_layers=cfg.num_hidden_layers
+        past_lens=[s.cache.get_seq_length() for s in batch_states]#How many prompt tokens each request has already prefilled in earlier steps
+        q_lens=[len(c) for c in batch_chunks]#How many new prompt tokens each request is prefilling in this step.
+        max_past=max(past_lens)
+        max_q=max(q_lens)
+
+        batch_cache=None
+        if max_past>0:#Padding....
+            batch_cache=DynamicCache()
+            num_kv_heads=getattr(cfg, "num_key_value_heads", cfg.num_attention_heads)
+            head_dim=getattr(cfg, "head_dim", cfg.hidden_size//cfg.num_attention_heads)
+            dtype=next(self.target.parameters()).dtype
+
+            for layer_idx in range(num_layers):
+                k_list, v_list=[], []
+                for s, p_len in zip(batch_states, past_lens):
+                    if p_len==0:#Brand new requests have no KV tensors yet..
+                        zeros=torch.zeros(
+                            (1, num_kv_heads, max_past, head_dim),
+                            dtype=dtype,
+                            device=self.device
+                        )
+                        k_list.append(zeros)
+                        v_list.append(zeros.clone())
+                    else:#partially filled gets paded.
+                        k, v=self._get_layer_kv(s.cache, layer_idx)
+                        pad=max_past-p_len
+                        if pad>0:
+                            pad_shape=(1, k.shape[1], pad, k.shape[3])
+                            zeros=torch.zeros(pad_shape, dtype=k.dtype, device=k.device)
+                            k=torch.cat([zeros, k], dim=2)
+                            v=torch.cat([zeros, v], dim=2)
+                        k_list.append(k)
+                        v_list.append(v)
+                batch_cache.update(
+                    torch.cat(k_list, dim=0),
+                    torch.cat(v_list, dim=0),
+                    layer_idx
+                )
+        rows=[c+[0]*(max_q-len(c)) for c in batch_chunks]
+        input_ids=torch.tensor(rows, dtype=torch.long, device=self.device)
+
+        attention_mask=torch.zeros(
+            (B, max_past+max_q), dtype=torch.long, device=self.device
+        )
+        for b, (p_len, q_len) in enumerate(zip(past_lens, q_lens)):
+            attention_mask[b, max_past-p_len:max_past+q_len]=1#For request b, every column in [max_past - p_len : max_past + q_len] is 1
+
+        position_ids=torch.tensor(
+            [[p_len+i if i< q_len else 0 for i in range(max_q)] for p_len, q_len in zip(past_lens, q_lens)],
+            dtype=torch.long,
+            device=self.device,
+        )
+
+        use_backbone=self._can_use_selective_lm_head()#lm_head just assign the score to all the vocab_words and argmax picks the probable one..
+
+        if use_backbone:
+            out=self.target.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=batch_cache,
+                use_cache=True,
+            )
+        else:
+            out=self.target(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=batch_cache,
+                use_cache=True,
+            )
+        self.prefill_forwards+=1
+
+        for layer_idx in range(num_layers):
+            k_batched, v_batched=self._get_layer_kv(out.past_key_values, layer_idx)
+            for b, (state, q_len) in enumerate(zip(batch_states, q_lens)):
+                state.cache.update(
+                    k_batched[b:b+1, :, max_past:max_past+q_len, :].contiguous(),
+                    v_batched[b:b+1, :, max_past:max_past+q_len, :].contiguous(),
+                    layer_idx,
+                )
+
+        finish_rows=[]
+        finish_cols=[]
+        for b, (state, q_len) in enumerate(zip(batch_states, q_lens)):
+            state.prefill_pos+=q_len
+            if state.is_decoding():
+                finish_rows.append(b)
+                finish_cols.append(q_len-1)
+
+        if finish_rows:#we only use lm_head on last token in prefill.. 
+            #so that decode again runs target.model and assigns score use lm_head
+            if use_backbone:
+                row_idx=torch.tensor(finish_rows, dtype=torch.long, device=self.device)
+                col_idx=torch.tensor(finish_cols, dtype=torch.long, device=self.device)
+                last_hidden=out.last_hidden_state[row_idx, col_idx, :]
+                finish_logits=self.target.lm_head(last_hidden)
+                next_tokens=torch.argmax(finish_logits, dim=-1).tolist()
+            else:
+                next_tokens=[
+                    int(torch.argmax(out.logits[b, col, :]).item())
+                    for b, col in zip(finish_rows, finish_cols)
+                ]
+            for b, next_token in zip(finish_rows, next_tokens):
+                state=batch_states[b]
+                tok=int(next_token)
+                state.last_token_id=tok
+                state.history.append(tok)
+                state.emitted+=1
+                emit(state.request_id, tok)
 
     def _build_batch_cache(self, states, lengths, max_len):#padding everything to max length
         num_layers=self.target.config.num_hidden_layers
@@ -212,6 +376,17 @@ class PrefillDecodeEngine:
             state.history.append(int(next_token))
             state.emitted+=1
             emit(state.request_id, int(next_token))
+
+    @staticmethod
+    def _ngram_draft(history: list[int], max_draft: int, ngram_size: int)->list[int]:
+        if max_draft<=0 or len(history)<ngram_size+1:
+            return []
+        needle=history[-ngram_size:]
+        limit=len(history)-ngram_size
+        for i in range(limit-1, -1, -1):#scanning backwards to prefer freshest context match
+            if history[i:i+ngram_size]==needle:
+                return history[i+ngram_size:i+ngram_size+max_draft]#ngram - search engine, max_draft - the output we predict after the ngram is satisfied
+        return []
 
     @torch.inference_mode()
     def decode_speculative(self, states, emit):
@@ -366,7 +541,6 @@ class PrefillDecodeEngine:
                     for i in keep_idx
                 ]
                 return
-            
 
         B=len(decodings_states)
         if B==1 and (old_cache is None or id(decodings_states[0]) not in old_index):
@@ -445,6 +619,43 @@ class PrefillDecodeEngine:
         self.batch_mask=new_mask
         self.batch_pos=new_pos
         self.batch_spans=new_spans
+
+    def _unpack_persistent_to_states(self, decoding_states):
+        if self.batch_cache is None:
+            return
+        old_index={id(s):i for i, s in enumerate(self.batch_states)}#Maps each request in self.batch_states to its row index old_b inside self.batch_cache.
+        to_unpack=[]
+        for s in decoding_states:
+            if id(s) in old_index:
+                old_b=old_index[id(s)]
+                spans=self.batch_spans[old_b]
+                s.cache=DynamicCache()
+                if len(spans)==1:
+                    c0, c1=spans[0]
+                    to_unpack.append((s, "slice", old_b, c0, c1))
+                else:
+                    cols=[c for c0, c1 in spans for c in range(c0, c1)]
+                    idx_t=torch.tensor(cols, dtype=torch.long, device=self.device)
+                    to_unpack.append((s, "gather", old_b, idx_t, None))
+
+        if to_unpack:#Loops through all 28 layers, slicing or gathering each request's clean valid KV into s.cache
+            num_layers=self.target.config.num_hidden_layers
+            for layer_idx in range(num_layers):
+                k_old_all, v_old_all=self._get_layer_kv(self.batch_cache, layer_idx)
+                for s , mode, old_b, a, b in to_unpack:
+                    if mode=="slice":
+                        s.cache.update(
+                            k_old_all[old_b:old_b+1, :, a:b, :].contiguous(),
+                            v_old_all[old_b:old_b+1, :, a:b, :].contiguous(),
+                            layer_idx,
+                        )
+                    else:
+                        s.cache.update(
+                            k_old_all[old_b:old_b+1].index_select(2, a).contiguous(),
+                            v_old_all[old_b:old_b+1].index_select(2, a).contiguous(),
+                            layer_idx,
+                        )
+        self._clear_persistent_cache()
 
     @torch.inference_mode()
     def decode_persistent(self, states, emit):
@@ -549,186 +760,6 @@ class PrefillDecodeEngine:
             self._append_span(self.batch_spans[b], cache_len, keep)
 
         self.batch_mask=full_mask
-
-    #================ Prefill ================
-    def prefill(self, state, chunk_size, emit):
-        """S3 Prefill: feed a chunk of prompt to fill KV cache."""
-        start=state.prefill_pos
-        end=start+chunk_size
-        chunk=state.prompt_ids[start:end]
-        will_finish=(start+len(chunk))>=len(state.prompt_ids)#Checks if this chunk reaches the end of state.prompt_ids
-
-        next_token=self.run_model(state, chunk, need_logits=will_finish)
-        self.prefill_forwards+=1
-        state.prefill_pos+=len(chunk)
-
-        if state.is_decoding():#emit the first output token only if entire prompt is finished
-            state.last_token_id=next_token
-            state.history.append(next_token)
-            state.emitted+=1
-            emit(state.request_id, next_token)
-
-    @torch.inference_mode()
-    def prefill_batch(self, batch_states, batch_chunks, emit):
-        if len(batch_states)==1 or not hasattr(self.target, "config"):
-            for state, chunk in zip(batch_states, batch_chunks):
-                self.prefill(state, len(chunk), emit)
-            return
-        B=len(batch_states)
-        cfg=self.target.config
-        num_layers=cfg.num_hidden_layers
-        past_lens=[s.cache.get_seq_length() for s in batch_states]#How many prompt tokens each request has already prefilled in earlier steps
-        q_lens=[len(c) for c in batch_chunks]#How many new prompt tokens each request is prefilling in this step.
-        max_past=max(past_lens)
-        max_q=max(q_lens)
-
-        batch_cache=None
-        if max_past>0:#Padding....
-            batch_cache=DynamicCache()
-            num_kv_heads=getattr(cfg, "num_key_value_heads", cfg.num_attention_heads)
-            head_dim=getattr(cfg, "head_dim", cfg.hidden_size//cfg.num_attention_heads)
-            dtype=next(self.target.parameters()).dtype
-
-            for layer_idx in range(num_layers):
-                k_list, v_list=[], []
-                for s, p_len in zip(batch_states, past_lens):
-                    if p_len==0:#Brand new requests have no KV tensors yet..
-                        zeros=torch.zeros(
-                            (1, num_kv_heads, max_past, head_dim),
-                            dtype=dtype,
-                            device=self.device
-                        )
-                        k_list.append(zeros)
-                        v_list.append(zeros.clone())
-                    else:#partially filled gets paded.
-                        k, v=self._get_layer_kv(s.cache, layer_idx)
-                        pad=max_past-p_len
-                        if pad>0:
-                            pad_shape=(1, k.shape[1], pad, k.shape[3])
-                            zeros=torch.zeros(pad_shape, dtype=k.dtype, device=k.device)
-                            k=torch.cat([zeros, k], dim=2)
-                            v=torch.cat([zeros, v], dim=2)
-                        k_list.append(k)
-                        v_list.append(v)
-                batch_cache.update(
-                    torch.cat(k_list, dim=0),
-                    torch.cat(v_list, dim=0),
-                    layer_idx
-                )
-        rows=[c+[0]*(max_q-len(c)) for c in batch_chunks]
-        input_ids=torch.tensor(rows, dtype=torch.long, device=self.device)
-
-        attention_mask=torch.zeros(
-            (B, max_past+max_q), dtype=torch.long, device=self.device
-        )
-        for b, (p_len, q_len) in enumerate(zip(past_lens, q_lens)):
-            attention_mask[b, max_past-p_len:max_past+q_len]=1#For request b, every column in [max_past - p_len : max_past + q_len] is 1
-
-        position_ids=torch.tensor(
-            [[p_len+i if i< q_len else 0 for i in range(max_q)] for p_len, q_len in zip(past_lens, q_lens)],
-            dtype=torch.long,
-            device=self.device,
-        )
-
-        use_backbone=(
-            self.use_selective_lm_head 
-            and hasattr(self.target, "model") 
-            and hasattr(self.target, "lm_head")
-        )#lm_head just assign the score to all the vocab_words and argmax picks the probable one..
-
-        if use_backbone:
-            out=self.target.model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_values=batch_cache,
-                use_cache=True,
-            )
-        else:
-            out=self.target(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                past_key_values=batch_cache,
-                use_cache=True,
-            )
-        self.prefill_forwards+=1
-
-        for layer_idx in range(num_layers):
-            k_batched, v_batched=self._get_layer_kv(out.past_key_values, layer_idx)
-            for b, (state, q_len) in enumerate(zip(batch_states, q_lens)):
-                state.cache.update(
-                    k_batched[b:b+1, :, max_past:max_past+q_len, :].contiguous(),
-                    v_batched[b:b+1, :, max_past:max_past+q_len, :].contiguous(),
-                    layer_idx,
-                )
-
-        finish_rows=[]
-        finish_cols=[]
-        for b, (state, q_len) in enumerate(zip(batch_states, q_lens)):
-            state.prefill_pos+=q_len
-            if state.is_decoding():
-                finish_rows.append(b)
-                finish_cols.append(q_len-1)
-
-        if finish_rows:#we only use lm_head on last token in prefill.. 
-            #so that decode again runs target.model and assigns score use lm_head
-            if use_backbone:
-                row_idx=torch.tensor(finish_rows, dtype=torch.long, device=self.device)
-                col_idx=torch.tensor(finish_cols, dtype=torch.long, device=self.device)
-                last_hidden=out.last_hidden_state[row_idx, col_idx, :]
-                finish_logits=self.target.lm_head(last_hidden)
-                next_tokens=torch.argmax(finish_logits, dim=-1).tolist()
-            else:
-                next_tokens=[
-                    int(torch.argmax(out.logits[b, col, :]).item())
-                    for b, col in zip(finish_rows, finish_cols)
-                ]
-            for b, next_token in zip(finish_rows, next_tokens):
-                state=batch_states[b]
-                tok=int(next_token)
-                state.last_token_id=tok
-                state.history.append(tok)
-                state.emitted+=1
-                emit(state.request_id, tok)
-
-    #=========== Step ================
-    def _unpack_persistent_to_states(self, decoding_states):
-        if self.batch_cache is None:
-            return
-        old_index={id(s):i for i, s in enumerate(self.batch_states)}#Maps each request in self.batch_states to its row index old_b inside self.batch_cache.
-        to_unpack=[]
-        for s in decoding_states:
-            if id(s) in old_index:
-                old_b=old_index[id(s)]
-                spans=self.batch_spans[old_b]
-                s.cache=DynamicCache()
-                if len(spans)==1:
-                    c0, c1=spans[0]
-                    to_unpack.append((s, "slice", old_b, c0, c1))
-                else:
-                    cols=[c for c0, c1 in spans for c in range(c0, c1)]
-                    idx_t=torch.tensor(cols, dtype=torch.long, device=self.device)
-                    to_unpack.append((s, "gather", old_b, idx_t, None))
-
-        if to_unpack:#Loops through all 28 layers, slicing or gathering each request's clean valid KV into s.cache
-            num_layers=self.target.config.num_hidden_layers
-            for layer_idx in range(num_layers):
-                k_old_all, v_old_all=self._get_layer_kv(self.batch_cache, layer_idx)
-                for s , mode, old_b, a, b in to_unpack:
-                    if mode=="slice":
-                        s.cache.update(
-                            k_old_all[old_b:old_b+1, :, a:b, :].contiguous(),
-                            v_old_all[old_b:old_b+1, :, a:b, :].contiguous(),
-                            layer_idx,
-                        )
-                    else:
-                        s.cache.update(
-                            k_old_all[old_b:old_b+1].index_select(2, a).contiguous(),
-                            v_old_all[old_b:old_b+1].index_select(2, a).contiguous(),
-                            layer_idx,
-                        )
-        self._clear_persistent_cache()
 
     def _clear_mixed_cache(self):
         self.mixed_cache=None
@@ -865,7 +896,6 @@ class PrefillDecodeEngine:
         self.mixed_len=cursor
 
     @torch.inference_mode()
-    @torch.inference_mode()
     def step_mixed(self, decoding_states, prefill_states, prefill_chunks, emit):
         self._unpack_persistent_to_states(decoding_states)
 
@@ -946,21 +976,35 @@ class PrefillDecodeEngine:
         position_ids=torch.tensor([flat_pos], dtype=torch.long, device=self.device)
         cache_position=torch.arange(tot_past, tot_past+tot_q, dtype=torch.long, device=self.device)
 
-        out=self.target.model(
-            input_ids=input_ids,
-            attention_mask=attn_mask,
-            position_ids=position_ids,
-            past_key_values=self.mixed_cache,
-            cache_position=cache_position,
-            use_cache=True,
-        )
+        use_backbone=self._can_use_selective_lm_head()
+        if use_backbone:
+            out=self.target.model(
+                input_ids=input_ids,
+                attention_mask=attn_mask,
+                position_ids=position_ids,
+                past_key_values=self.mixed_cache,
+                cache_position=cache_position,
+                use_cache=True,
+            )
+        else:
+            out=self.target(
+                input_ids=input_ids,
+                attention_mask=attn_mask,
+                position_ids=position_ids,
+                past_key_values=self.mixed_cache,
+                cache_position=cache_position,
+                use_cache=True,
+            )
         self.decode_forwards+=1
         self.mixed_cache=out.past_key_values
         self.mixed_len=tot_past+tot_q
 
         idx_t=torch.tensor(needed_idx, dtype=torch.long, device=self.device)
-        selected_hidden=out.last_hidden_state[0, idx_t, :]#Gathers only the hidden states at needed_idx (all decode tokens + finishing prefill tokens)
-        selected_logits=self.target.lm_head(selected_hidden)
+        if use_backbone:
+            selected_hidden=out.last_hidden_state[0, idx_t, :]#Gathers only the hidden states at needed_idx (all decode tokens + finishing prefill tokens)
+            selected_logits=self.target.lm_head(selected_hidden)
+        else:
+            selected_logits=out.logits[0, idx_t, :]
         all_preds=torch.argmax(selected_logits, dim=-1).tolist()
 
         dec_keeps=[]
@@ -1024,6 +1068,41 @@ class PrefillDecodeEngine:
         if not self.use_mixed_cache:
             self._unpack(self.active)
 
+    #=========== Step ================
+    def _run_decode_phase(self, decoding_states, emit):
+        if not decoding_states:
+            self._clear_persistent_cache()
+            return
+        if self.use_persistent_cache and self.use_batch_decode and hasattr(self.target, "config"):
+            self.decode_persistent(decoding_states, emit)
+        elif self.use_speculative and self.use_batch_decode:
+            self.decode_speculative(decoding_states, emit)
+        elif self.use_speculative and not self.use_batch_decode:
+            for state in decoding_states:
+                self.decode_speculative([state], emit)
+        else:
+            self.decode_batch(decoding_states, emit)
+
+    def _run_prefill_phase(self, busy, emit):
+        chunk_size=self.busy_chunk_size if busy else self.idle_chunk_size
+        prefilling_states=[
+            state for state in self.active
+            if not state.is_decoding()
+        ]
+        if not prefilling_states:
+            return
+        prefilling_states.sort(key=lambda s: s.rem_prefill())
+        if busy:
+            self.busy_chunk_uses+=1
+        else:
+            self.idle_chunk_uses+=1
+
+        if self.use_batch_prefill:
+            batch_states, batch_chunks=self._select_prefill_batch(prefilling_states, chunk_size)
+            self.prefill_batch(batch_states, batch_chunks, emit)
+        else:
+            self.prefill(prefilling_states[0], chunk_size, emit)
+
     def step(self, arrivals, emit):
         self.admit_requests(arrivals)#send new requests to waiting queue
 
@@ -1038,76 +1117,19 @@ class PrefillDecodeEngine:
             if not state.is_decoding()
         ]
 
-        can_mix=(
-            self.use_mixed_batching
-            and decoding_count>0
-            and len(prefilling_states)>0
-            and self.use_batch_decode
-            and self.use_batch_prefill
-            and hasattr(self.target, "config")
-            and hasattr(self.target, "model")
-            and hasattr(self.target, "lm_head")
-        )
-
-        if can_mix:
+        if self._can_use_mixed_batching(decoding_count, prefilling_states):
             #Selects the same shortest-remaining-first prefill chunks up to self.busy_chunk_size, 
             #increments self.busy_chunk_uses, and runs one step_mixed(...) call instead of separate decode + prefill passes.
             prefilling_states.sort(key=lambda s: s.rem_prefill())
             self.busy_chunk_uses+=1
-            budget=self.busy_chunk_size
-            batch_states, batch_chunks=[], []
-            for s in prefilling_states:
-                take=min(s.rem_prefill(), budget)
-                if take<=0:
-                    break
-                batch_states.append(s)
-                batch_chunks.append(s.prompt_ids[s.prefill_pos:s.prefill_pos+take])
-                budget-=take
-                if budget==0:
-                    break
+            batch_states, batch_chunks=self._select_prefill_batch(prefilling_states, self.busy_chunk_size)
             self.step_mixed(decoding_states, batch_states, batch_chunks, emit)
         else:
             self._unpack(self.active)
-            if decoding_count>0:
-                if self.use_persistent_cache and self.use_batch_decode and hasattr(self.target, "config"):
-                    self.decode_persistent(decoding_states, emit)
-                elif self.use_speculative and self.use_batch_decode:
-                    self.decode_speculative(decoding_states, emit)
-                else:
-                    self.decode_batch(decoding_states, emit)
-            else:
-                self._clear_persistent_cache()
-
+            self._run_decode_phase(decoding_states, emit)
 
             #========== prefill phase ==============
-            busy=decoding_count>0
-            chunk_size=self.busy_chunk_size if decoding_count>0 else self.idle_chunk_size
-            prefilling_states=[
-                state for state in self.active
-                if not state.is_decoding()
-            ]
-            if prefilling_states:
-                prefilling_states.sort(key=lambda s: s.rem_prefill())
-                if busy:
-                    self.busy_chunk_uses+=1
-                else:
-                    self.idle_chunk_uses+=1
-                
-                if self.use_batch_prefill:
-                    budget=chunk_size
-                    batch_states,batch_chunks=[], []
-                    for s in prefilling_states:
-                        take=min(s.rem_prefill(), budget)#Greedily slices as many tokens as fit in the remaining budget from each waiting request
-                        if take<=0:
-                            break
-                        batch_states.append(s)
-                        batch_chunks.append(s.prompt_ids[s.prefill_pos:s.prefill_pos+take])
-                        budget-=take
-                        if budget==0:
-                            break
-                    self.prefill_batch(batch_states, batch_chunks, emit)
-                else:
-                    self.prefill(prefilling_states[0], chunk_size, emit)
+            self._run_prefill_phase(decoding_count>0, emit)
 
         running=[]
         for state in self.active:
