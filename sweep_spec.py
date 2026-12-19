@@ -7,7 +7,7 @@ import torch
 import submission
 import src.driver as driver
 
-BUSY_CHUNK_SIZES = [256, 320, 384, 512]
+BUSY_CHUNK_SIZES = [128, 160, 256, 320, 384, 512]
 ABLATION_BUSY_CHUNK_SIZE = 192
 FIXED_SPEC_K = 8
 FIXED_NGRAM_SIZE = 4
