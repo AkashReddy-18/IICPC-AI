@@ -37,8 +37,8 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
             use_speculative=True,
             use_batch_prefill=True,
             use_persistent_cache=True,
-            use_selective_lm_head=False,
-            
+            use_selective_lm_head=True,
+            use_mixed_batching=False,
             spec_k=8,
             ngram_size=4,
         )
@@ -51,7 +51,7 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
         use_batch_prefill=True,
         use_persistent_cache=True,
         use_selective_lm_head=True,
-        
+        use_mixed_batching=True,
         spec_k=8,
         ngram_size=4,
     )
