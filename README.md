@@ -1,6 +1,6 @@
 # Drafts on Two Clocks — LLM Inference Engine
 
-An exact-match, low-latency inference engine for **Qwen2.5-1.5B** (FP16 on a single T4 GPU) built around iteration-level scheduling, Sarathi-style mixed prefill+decode batching, persistent KV cache management, selective `lm_head` projection, and lossless n-gram speculative decoding (`spec_k=7`, `ngram_size=4`).
+An low-latency inference engine for **Qwen2.5-1.5B** (FP16 on a single T4 GPU) built around iteration-level scheduling, Sarathi-style mixed prefill+decode batching, persistent KV cache management, selective `lm_head` projection, and lossless n-gram speculative decoding (`spec_k=7`, `ngram_size=4`).
 
 For full design details, cache ownership, and analysis, see [`report.pdf`](report.pdf).
 
