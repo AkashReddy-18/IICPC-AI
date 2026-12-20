@@ -18,7 +18,6 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.baseline import BaselineEngine
 from submission import make_engine
-from src.tracking import save_and_compare
 
 MODEL_ID="Qwen/Qwen2.5-1.5B"
 REVISION="8faed761d45a263340a0528343f099c05c9a4323"
@@ -199,15 +198,15 @@ def main()->None:
             "target_revision":REVISION,
         },
         "workloads":{"burst":{}, "pressure":{}},
+        "summary":{"burst":{}, "pressure":{}},
     }
 
-    summary={"burst": {}, "pressure": {}}
     for wname in ["burst", "pressure"]:
         print(f"\n=== Workload: {wname} ===")
         for variant in ["baseline", "optimized", "ablation"]:
             trials=[]
             summaries=[]
-            last_counters=[]
+            last_counters={}
 
             for _ in range(3):
                 trail_data, counters=run_trial(ctx, variant, wname, data[wname])
@@ -226,9 +225,18 @@ def main()->None:
                     if t[r["request_id"]]["token_ids"]==ref[r["request_id"]]["token_ids"]
                 )
                 exact_trials.append(f"{exact}/{len(data[wname])}")
-            med_makespan=statistics.median(s["makespan_ms"] for s in summaries)
-            med_ttft=statistics.median(s["p95_ttft_ms"]for s in summaries)
-            med_mib=statistics.median(s["peak_mib"] for s in summaries)
+
+            makespans=[s["makespan_ms"] for s in summaries]
+            ttfts=[s["p95_ttft_ms"] for s in summaries]
+            mibs=[s["peak_mib"] for s in summaries]
+
+            med_makespan=statistics.median(makespans)
+            med_ttft=statistics.median(ttfts)
+            med_mib=statistics.median(mibs)
+
+            var_makespan=statistics.variance(makespans) if len(makespans)>1 else 0.0
+            var_ttft=statistics.variance(ttfts) if len(ttfts)>1 else 0.0
+            var_mib=statistics.variance(mibs) if len(mibs)>1 else 0.0
 
             line=(
                 f"[{variant:9s}] exact={exact_trials} | "
@@ -237,21 +245,31 @@ def main()->None:
                 f"peak_MiB={med_mib:.1f}"
             )
 
-            variant_summary={  
+            variant_summary={
                 "exact": exact_trials,
-                "makespan": round(med_makespan, 1),
-                "p95_TTFT": round(med_ttft, 1),
-                "peak_MiB": round(med_mib, 1),
+                "medians": {
+                    "makespan_ms": round(med_makespan, 1),
+                    "p95_ttft_ms": round(med_ttft, 1),
+                    "peak_mib": round(med_mib, 1),
+                },
+                "variance": {
+                    "makespan_ms": round(var_makespan, 2),
+                    "p95_ttft_ms": round(var_ttft, 2),
+                    "peak_mib": round(var_mib, 2),
+                },
+                "counters": last_counters,
             }
 
             if wname=="pressure":
-                med_gap=statistics.median(s["p95_worst_gap_ms"] for s in summaries)
+                gaps=[s["p95_worst_gap_ms"] for s in summaries]
+                med_gap=statistics.median(gaps)
+                var_gap=statistics.variance(gaps) if len(gaps)>1 else 0.0
                 line+=f" | p95_worst_gap_ms={med_gap:.1f}ms"
-                variant_summary["p95_worst_gap_ms"]=round(med_gap, 1)
+                variant_summary["medians"]["p95_worst_gap_ms"]=round(med_gap, 1)
+                variant_summary["variance"]["p95_worst_gap_ms"]=round(var_gap, 2)
             if last_counters["prefill_forwards"] is not None:
                 line+=f" | counters={last_counters}"
-                variant_summary["counters"]=last_counters
-            summary[wname][variant]=variant_summary
+            output["summary"][wname][variant]=variant_summary
             print(line)
 
     result_dir=REPO_ROOT/"results"
@@ -259,7 +277,6 @@ def main()->None:
     out_file=result_dir/"practice.json"
     out_file.write_text(json.dumps(output, indent=2))
     print(f"\nsaved {out_file}")
-    save_and_compare(summary, tag="kv_pool_v1")
 
 if __name__=="__main__":
     main()
