@@ -40,7 +40,7 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
             use_selective_lm_head=True,
             use_mixed_batching=True,
             use_mixed_cache=False,
-            spec_k=8,
+            spec_k=7,
             ngram_size=4,
         )
     return PrefillDecodeEngine(
@@ -54,7 +54,7 @@ def make_engine(context: Context, variant: Literal["optimized", "ablation"]) -> 
         use_selective_lm_head=True,
         use_mixed_batching=True,
         use_mixed_cache=True,
-        spec_k=8,
+        spec_k=7,
         ngram_size=4,
     )
     raise NotImplementedError("Implement the optimized and ablation variants.")

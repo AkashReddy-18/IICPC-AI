@@ -39,7 +39,7 @@ class PrefillDecodeEngine:
         use_selective_lm_head=True,
         use_mixed_batching=True,
         use_mixed_cache=True,
-        spec_k=8,
+        spec_k=7,
         ngram_size=4
     ):
         self.target=context.target
