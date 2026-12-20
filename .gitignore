@@ -5,7 +5,6 @@ __pycache__/
 colab.ipynb
 public-inputs.json
 test_results/
-benchmark/setup_t4.py
 sweep_spec.py
 src/tracker.py
 evaluation.md
