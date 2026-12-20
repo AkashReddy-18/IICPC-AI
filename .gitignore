@@ -1,6 +1,15 @@
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
 colab.ipynb
 public-inputs.json
-results/
+test_results/
 benchmark/setup_t4.py
+sweep_spec.py
+src/tracker.py
+evaluation.md
+evaluation.pdf
+problem-statement.md
+problem-statement.pdf
+public-workloads.json
